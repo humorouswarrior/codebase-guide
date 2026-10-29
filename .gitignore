@@ -1,0 +1,8 @@
+# Python bytecode from test runs
+__pycache__/
+*.pyc
+# virtual environments
+.venv/
+venv/
+# codeguide docs written into the folder it was run from (codeguide docs . → ./codeguide-<repo>/)
+/codeguide-*/

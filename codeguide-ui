@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""codeguide-ui — a local web interface for codeguide: explore and ask about a codebase in the browser.
+
+  codeguide-ui                     start on http://127.0.0.1:8766 and open the browser
+  codeguide-ui ~/code/myproject    … with this repository open
+  codeguide-ui --port 9000 --no-browser
+
+Everything runs on this machine: the page talks only to this server, and this server talks only to the
+local llama-server (`llm start`). The list of repositories, questions and explanations are kept in
+~/.local/share/codeguide-ui (CODEGUIDE_UI_DATA); generated docs go to its docs/ folder unless you choose
+another. Same engine as the codeguide command: every citation is checked against the code.
+"""
+import argparse, importlib.machinery, importlib.util, json, os, queue, re, secrets, shutil, subprocess, sys
+import threading, time, urllib.parse, urllib.request, uuid, webbrowser
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_loader = importlib.machinery.SourceFileLoader("codeguide", os.path.join(HERE, "codeguide"))
+_spec = importlib.util.spec_from_loader("codeguide", _loader)
+cg = importlib.util.module_from_spec(_spec)
+_loader.exec_module(cg)
+
+DATA = os.path.expanduser(os.environ.get("CODEGUIDE_UI_DATA", "~/.local/share/codeguide-ui"))
+INDEX = os.path.join(HERE, "ui", "index.html")
+KEEP_EXPLAINS = 60
+DOC_ORDER = ["README.md", "ARCHITECTURE.md", "MODULES.md", "ONBOARDING.md", "FILES.md"]
+
+
+class ApiError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+class Cancelled(Exception):
+    pass
+
+
+def cg_error(e):
+    """codeguide reports problems with sys.exit("codeguide: …")."""
+    return str(e.code if isinstance(e, SystemExit) else e).removeprefix("codeguide: ").strip() or "failed"
+
+
+# ── repositories ─────────────────────────────────────────────────────────────
+class Workspace:
+    """One repository: its settings and history on disk, and (in memory) the scanned Repo and Q&A sessions."""
+
+    def __init__(self, wid, meta):
+        self.id, self.meta = wid, meta
+        self.repo, self.scanned, self.sessions, self.summaries_for = None, 0, {}, None
+        self.lock = threading.RLock()
+
+    @property
+    def file(self):
+        return os.path.join(DATA, "repos", self.id + ".json")
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.file), exist_ok=True)
+        tmp = self.file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.meta, f, indent=1)
+        os.replace(tmp, self.file)
+
+    @property
+    def docs_dir(self):
+        return self.meta.get("docs_out") or os.path.join(DATA, "docs", self.id)
+
+    def scan(self):
+        with self.lock:
+            if not os.path.isdir(self.meta["path"]):
+                raise ApiError(410, f"the folder no longer exists: {self.meta['path']}")
+            try:
+                self.repo = cg.scan(self.meta["path"], self.meta.get("include_vendored", False), self.meta.get("exclude", []))
+            except SystemExit as e:
+                raise ApiError(400, cg_error(e))
+            if not self.repo.files:
+                raise ApiError(400, f"no source files found in {self.meta['path']}")
+            self.scanned, self.sessions, self.summaries_for = time.time(), {}, None
+            return self.repo
+
+    def get_repo(self, model=None):
+        with self.lock:
+            if self.repo is None:
+                self.scan()
+            if model and self.summaries_for != model:
+                for f in self.repo.files:
+                    f.summary, f.role, f.key_symbols = "", "", []
+                cg.load_cached_summaries(self.repo, model)
+                for f in self.repo.files:
+                    if cg.trivial(f) and not f.summary:
+                        f.summary = "Empty file."
+                self.summaries_for = model
+            return self.repo
+
+    def session(self, model):
+        with self.lock:
+            repo = self.get_repo(model)
+            s = self.sessions.get(model)
+            if s is None:
+                s = self.sessions[model] = cg.Session(repo, model)
+                s.history = [(t["question"], t["result"].get("answer", "")) for t in self.meta["turns"][-6:]
+                             if t.get("result")]
+            return s
+
+    def summary(self):
+        m = self.meta
+        return {"id": self.id, "name": m["name"], "path": m["path"], "opened": m.get("opened", 0),
+                "files": m.get("files", 0), "turns": len(m["turns"]), "exclude": m.get("exclude", [])}
+
+
+class Store:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.ws = {}
+        os.makedirs(os.path.join(DATA, "repos"), exist_ok=True)
+        for name in os.listdir(os.path.join(DATA, "repos")):
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(DATA, "repos", name)) as f:
+                    meta = json.load(f)
+                meta.setdefault("turns", [])
+                meta.setdefault("explains", [])
+                self.ws[name[:-5]] = Workspace(name[:-5], meta)
+            except (OSError, ValueError):
+                continue
+
+    def open(self, path, exclude=(), include_vendored=False):
+        path = os.path.realpath(os.path.expanduser(path.strip()))
+        if not os.path.exists(path):
+            raise ApiError(404, f"not found: {path}")
+        if not os.path.isdir(path):
+            raise ApiError(400, f"not a folder: {path}")
+        exclude = [e.strip() for e in exclude if e.strip()]
+        with self.lock:
+            ws = next((w for w in self.ws.values() if w.meta["path"] == path), None)
+            if ws is None:
+                ws = Workspace(uuid.uuid4().hex[:10], {"path": path, "name": os.path.basename(path) or path,
+                                                     "added": time.time(), "turns": [], "explains": []})
+            changed = ws.meta.get("exclude", []) != exclude or ws.meta.get("include_vendored", False) != include_vendored
+            ws.meta.update(exclude=exclude, include_vendored=include_vendored, opened=time.time())
+            if changed or ws.repo is None or time.time() - ws.scanned > 5:
+                ws.scan()  # reopening rescans: the code may have changed
+            ws.meta["files"] = len(ws.repo.files)
+            ws.save()
+            self.ws[ws.id] = ws
+            return ws
+
+    def get(self, wid):
+        ws = self.ws.get(wid or "")
+        if not ws:
+            raise ApiError(404, "no such repository (it was removed from the list)")
+        return ws
+
+    def remove(self, wid):
+        with self.lock:
+            ws = self.get(wid)
+            try:
+                os.remove(ws.file)
+            except OSError:
+                pass
+            del self.ws[wid]
+
+    def listing(self):
+        return sorted((w.summary() for w in self.ws.values()), key=lambda x: -x["opened"])
+
+
+# ── jobs: one worker, so the model is never asked two things at once ─────────
+class Job:
+    def __init__(self, kind, wid, fn, label=""):
+        self.id, self.kind, self.wid, self.fn, self.label = uuid.uuid4().hex[:12], kind, wid, fn, label
+        self.events, self.done, self.cond = [], False, threading.Condition()
+        self.started, self.cancelled = None, False
+
+    def emit(self, **ev):
+        with self.cond:
+            self.events.append(ev)
+            if ev["type"] in ("done", "error"):
+                self.done = True
+            self.cond.notify_all()
+
+
+class Worker:
+    def __init__(self):
+        self.q, self.jobs, self.pending, self.lock = queue.Queue(), {}, [], threading.Lock()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def submit(self, kind, wid, fn, label=""):
+        job = Job(kind, wid, fn, label)
+        with self.lock:
+            self.jobs[job.id] = job
+            ahead = [j for j in self.pending if not j.cancelled]
+            self.pending.append(job)
+        if ahead:
+            job.emit(type="progress", msg=f"waiting for {len(ahead)} earlier request(s)…")
+        self.q.put(job)
+        return job
+
+    def cancel(self, jid):
+        job = self.jobs.get(jid)
+        if not job:
+            raise ApiError(404, "no such job")
+        job.cancelled = True
+        return job
+
+    def run(self):
+        while True:
+            job = self.q.get()
+            if job.cancelled:
+                with self.lock:
+                    self.pending.remove(job)
+                job.emit(type="error", error="cancelled", cancelled=True)
+                continue
+            job.started = time.time()
+
+            def hook(msg, job=job):
+                if job.cancelled:
+                    raise Cancelled()
+                job.emit(type="progress", msg=msg)
+            cg.PROGRESS = hook
+            try:
+                job.emit(type="done", result=job.fn(job))
+            except Cancelled:
+                job.emit(type="error", error="cancelled", cancelled=True)
+            except ApiError as e:
+                job.emit(type="error", error=e.msg)
+            except SystemExit as e:
+                job.emit(type="error", error=cg_error(e))
+            except Exception as e:  # never kill the worker
+                job.emit(type="error", error=f"{type(e).__name__}: {e}")
+            finally:
+                cg.PROGRESS = None
+                with self.lock:
+                    self.pending.remove(job)
+                for jid in [j for j, x in self.jobs.items() if x.done and x.started and time.time() - x.started > 3600]:
+                    self.jobs.pop(jid, None)
+
+    def busy(self, wid):
+        return [{"id": j.id, "kind": j.kind, "label": j.label} for j in self.pending if j.wid == wid and not j.cancelled]
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+def server_models():
+    try:
+        data = json.load(urllib.request.urlopen(cg.URL + "/models", timeout=3))["data"]
+    except (OSError, ValueError, KeyError):
+        return {"server": False, "models": [], "loaded": None}
+    models = [{"id": m["id"], "status": m.get("status", {}).get("value", "loaded")} for m in data]
+    loaded = next((m["id"] for m in models if m["status"] == "loaded"), None)
+    return {"server": True, "models": models, "loaded": loaded}
+
+
+def need_server():
+    if not server_models()["server"]:
+        raise ApiError(503, f"the local LLM server is not running at {cg.URL}: start it with `llm start`")
+
+
+def snippet(repo, path, a, b, pad=2, most=14):
+    f = repo.by_path.get(path)
+    if not f:
+        return None
+    lo, hi = max(1, a - pad), min(len(f.lines), max(a, b) + pad)
+    hi = min(hi, lo + most - 1)
+    return {"from": lo, "lines": [cg.clip(f.lines[i - 1]) for i in range(lo, hi + 1)], "lang": f.lang}
+
+
+def overview(ws, model):
+    repo = ws.get_repo(model)
+    langs, total = Counter(), 0
+    for f in repo.files:
+        langs[f.lang] += len(f.lines)
+        total += len(f.lines)
+    edges = repo.module_edges()
+    guides = {}
+    doc = read_docs_json(ws)
+    if doc:
+        guides = doc.get("modules", {})
+    modules = []
+    for m, fs in repo.modules.items():
+        top = sorted((s for f in fs for s in f.symbols if s[1] in ("class", "type")), key=lambda s: s[2])[:4]
+        modules.append({"name": m, "files": len(fs), "lines": sum(len(f.lines) for f in fs),
+                        "uses": sorted({b for (a, b) in edges if a == m}), "used_by": sorted({a for (a, b) in edges if b == m}),
+                        "types": [s[0] for s in top], "purpose": guides.get(m, {}).get("purpose", ""),
+                        "start_here": guides.get(m, {}).get("start_here", "")})
+    real = [f for f in repo.files if not cg.trivial(f)]  # empty files are described without the model
+    summarised = sum(1 for f in real if f.summary)
+    return {"id": ws.id, "name": repo.name, "root": repo.root, "git": repo.is_git, "skipped": dict(repo.skipped),
+            "files": len(repo.files), "lines": total, "definitions": sum(len(f.symbols) for f in repo.files),
+            "languages": langs.most_common(), "modules": modules,
+            "edges": [{"from": a, "to": b, "n": n} for (a, b), n in edges.items()],
+            "entry_points": cg.entry_points(repo), "commands": cg.commands(repo)[:20],
+            "hot": cg.git_activity(repo), "summarised": summarised, "summarisable": len(real), "scanned": ws.scanned,
+            "about": {"one_liner": doc["overview"].get("one_liner", ""), "summary": doc["overview"].get("summary", ""),
+                      "model": doc.get("model")} if doc and doc.get("overview") else None,
+            "docs": docs_state(ws), "exclude": ws.meta.get("exclude", []),
+            "include_vendored": ws.meta.get("include_vendored", False)}
+
+
+def tree(ws, model):
+    repo = ws.get_repo(model)
+    return [{"path": f.path, "lang": f.lang, "lines": len(f.lines), "role": f.role, "summary": f.summary,
+             "module": repo.module_of[f.path], "symbols": len(f.symbols)} for f in repo.files]
+
+
+def file_info(ws, model, path):
+    repo = ws.get_repo(model)
+    f = repo.by_path.get(path)
+    if not f:
+        raise ApiError(404, f"not a source file of this repository: {path}")
+    return {"path": f.path, "lang": f.lang, "text": f.text, "lines": len(f.lines), "module": repo.module_of[f.path],
+            "symbols": [{"name": s[0], "kind": s[1], "start": s[2], "end": s[3]} for s in f.symbols],
+            "uses": sorted(f.deps), "used_by": sorted(g.path for g in repo.files if f.path in g.deps),
+            "summary": f.summary, "role": f.role, "key_symbols": f.key_symbols,
+            "explains": [e for e in ws.meta["explains"] if e["result"]["file"] == path][-8:]}
+
+
+def read_docs_json(ws):
+    try:
+        with open(os.path.join(ws.docs_dir, "codeguide.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def docs_state(ws):
+    p = os.path.join(ws.docs_dir, "codeguide.json")
+    if not os.path.exists(p):
+        return {"exists": False, "out": ws.docs_dir}
+    return {"exists": True, "out": ws.docs_dir, "at": os.path.getmtime(p), "model": ws.meta.get("docs_model"),
+            "seconds": ws.meta.get("docs_seconds"), "unverified": ws.meta.get("docs_unverified", [])}
+
+
+def docs_pages(ws):
+    st = docs_state(ws)
+    if not st["exists"]:
+        return {**st, "pages": []}
+    pages = []
+    for name in DOC_ORDER:
+        try:
+            with open(os.path.join(ws.docs_dir, name), encoding="utf-8") as f:
+                pages.append({"name": name, "text": f.read()})
+        except OSError:
+            continue
+    return {**st, "pages": pages, "repo_root": ws.meta["path"]}
+
+
+def suggestions(limit=12):
+    """Git repositories in the usual places, for the 'open repository' dialog."""
+    home = os.path.expanduser("~")
+    found, seen = [], set()
+    for base in [os.path.join(home, d) for d in ("code", "src", "projects", "dev", "work", "git", "repos", "Desktop", "Documents")] + [home]:
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirs, _ in os.walk(base):
+            depth = dirpath[len(base):].count(os.sep)
+            if ".git" in dirs:
+                if dirpath not in seen:
+                    seen.add(dirpath)
+                    found.append(dirpath)
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in cg.SKIP_DIRS] if depth < 3 else []
+            if len(found) >= 40:
+                break
+    found.sort(key=lambda p: -os.path.getmtime(p))
+    return [{"path": p, "name": os.path.basename(p), "short": p.replace(home, "~", 1)} for p in found[:limit]]
+
+
+def complete(prefix):
+    """Folder name completion for the path field."""
+    raw = os.path.expanduser(prefix or "~/")
+    base, part = (raw, "") if raw.endswith("/") else os.path.split(raw)
+    try:
+        names = sorted(n for n in os.listdir(base or "/") if n.lower().startswith(part.lower())
+                       and os.path.isdir(os.path.join(base or "/", n)) and (part.startswith(".") or not n.startswith(".")))
+    except OSError:
+        return []
+    home = os.path.expanduser("~")
+    return [os.path.join(base, n).replace(home, "~", 1) + "/" for n in names[:12]]
+
+
+# ── the API ──────────────────────────────────────────────────────────────────
+class App:
+    def __init__(self):
+        self.store, self.worker, self.token = Store(), Worker(), secrets.token_hex(16)
+        self._suggest = None
+
+    def model_of(self, body_model):
+        return str(body_model or "") or server_models()["loaded"] or "coder"
+
+    def ask(self, ws, question, model):
+        def run(job):
+            need_server()
+            t0 = time.time()
+            job.emit(type="progress", msg="searching the code…")
+            s = ws.session(model)
+            res = s.ask(question)
+            for c in res.get("checks", []):
+                c["snippet"] = snippet(ws.repo, c["file"], c["start_line"], c["end_line"]) if c["status"] == "ok" else None
+            turn = {"id": uuid.uuid4().hex[:10], "question": question, "result": res, "model": model,
+                    "seconds": round(time.time() - t0, 1), "at": time.time()}
+            with ws.lock:
+                ws.meta["turns"].append(turn)
+                ws.save()
+            return {"turn": turn}
+        return self.worker.submit("ask", ws.id, run, question)
+
+    def explain(self, ws, path, symbol, model):
+        repo = ws.get_repo(model)
+        f = repo.by_path.get(path)
+        if not f:
+            raise ApiError(404, f"not a source file of this repository: {path}")
+        if symbol and not any(s[0] == symbol or s[0].split(".")[-1] == symbol for s in f.symbols):
+            raise ApiError(404, f"no definition named {symbol!r} in {path}")
+
+        def run(job):
+            need_server()
+            t0 = time.time()
+            job.emit(type="progress", msg=f"reading {symbol or path} with {model}…")
+            res = cg.explain(ws.get_repo(model), model, path, symbol or None)
+            entry = {"id": uuid.uuid4().hex[:10], "result": res, "model": model, "seconds": round(time.time() - t0, 1),
+                     "at": time.time()}
+            with ws.lock:
+                ws.meta["explains"] = ([e for e in ws.meta["explains"] if not (e["result"]["file"] == path and
+                                        e["result"]["symbol"] == (symbol or None))] + [entry])[-KEEP_EXPLAINS:]
+                ws.save()
+            return {"explain": entry}
+        return self.worker.submit("explain", ws.id, run, f"{path}:{symbol}" if symbol else path)
+
+    def docs(self, ws, model, max_files, out):
+        def run(job):
+            need_server()
+            repo = ws.get_repo(model)
+            dest = os.path.abspath(os.path.expanduser(out)) if out else os.path.join(DATA, "docs", ws.id)
+            res = cg.write_docs(repo, model, dest, max(1, max_files))
+            with ws.lock:
+                ws.meta.update(docs_out=dest if out else None, docs_model=model, docs_seconds=res["seconds"],
+                               docs_unverified=res["unverified"])
+                ws.save()
+            ws.summaries_for = None  # reload: new summaries were written
+            return {"docs": docs_state(ws), "seconds": res["seconds"]}
+        return self.worker.submit("docs", ws.id, run, "docs")
+
+    def suggest(self):
+        if self._suggest is None or time.time() - self._suggest[0] > 120:
+            self._suggest = (time.time(), suggestions())
+        return self._suggest[1]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "codeguide-ui"
+    app: App = None
+
+    def log_message(self, fmt, *args):
+        if len(args) > 1 and str(args[1]).startswith("5"):
+            sys.stderr.write("codeguide-ui: %s\n" % (fmt % args))
+
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1_000_000:
+            raise ApiError(413, "request too large")
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            raise ApiError(400, "invalid JSON")
+        if not isinstance(body, dict):
+            raise ApiError(400, "expected a JSON object")
+        return body
+
+    def local_host(self):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").startswith("[") \
+            else (self.headers.get("Host") or "").split("]")[0] + "]"
+        if host not in ("127.0.0.1", "localhost", "[::1]"):
+            raise ApiError(403, "forbidden host")
+
+    def check_origin(self, params):
+        """Only this machine's pages may use the API: right Host (no DNS rebinding) and the per-run token."""
+        self.local_host()
+        token = self.headers.get("X-Codeguide-Token") or params.get("token", [""])[0]
+        if not secrets.compare_digest(token, self.app.token):
+            raise ApiError(403, "missing or wrong token (reload the page)")
+
+    def route(self, method):
+        url = urllib.parse.urlparse(self.path)
+        params = urllib.parse.parse_qs(url.query)
+        p1 = lambda k, d=None: params.get(k, [d])[0]  # noqa: E731
+        try:
+            if method == "GET" and url.path in ("/", "/index.html"):
+                self.local_host()
+                with open(INDEX, encoding="utf-8") as f:
+                    body = f.read().replace("__CODEGUIDE_TOKEN__", self.app.token).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; "
+                                 "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if not url.path.startswith("/api/"):
+                raise ApiError(404, "not found")
+            self.check_origin(params)
+            app, store = self.app, self.app.store
+            path = url.path[5:]
+            if method == "GET":
+                if path == "status":
+                    st = server_models()
+                    return self.send_json({**st, "default": st["loaded"] or "coder", "repos": store.listing(),
+                                           "editor": bool(shutil.which("code")), "data": DATA})
+                if path == "events":
+                    return self.stream(p1("job", ""), int(p1("from", "0") or 0))
+                if path == "suggest":
+                    return self.send_json(app.suggest())
+                if path == "complete":
+                    return self.send_json(complete(p1("path", "")))
+                ws = store.get(p1("repo"))
+                model = app.model_of(p1("model"))
+                if path == "overview":
+                    return self.send_json(overview(ws, model))
+                if path == "tree":
+                    return self.send_json(tree(ws, model))
+                if path == "file":
+                    return self.send_json(file_info(ws, model, p1("path", "")))
+                if path == "turns":
+                    return self.send_json({"turns": ws.meta["turns"], "busy": app.worker.busy(ws.id)})
+                if path == "docs":
+                    return self.send_json(docs_pages(ws))
+                raise ApiError(404, "not found")
+            if method == "POST":
+                body = self.body_json()
+                if path == "open":
+                    ex = body.get("exclude") or []
+                    if isinstance(ex, str):
+                        ex = [x for x in re.split(r"[,\n]", ex)]
+                    raw = str(body.get("path", "")).strip()
+                    if not raw:
+                        raise ApiError(400, "enter the path of a folder")
+                    ws = store.open(raw, [str(x) for x in ex], bool(body.get("include_vendored")))
+                    return self.send_json(ws.summary())
+                if path == "cancel":
+                    app.worker.cancel(str(body.get("job", "")))
+                    return self.send_json({"ok": True})
+                ws = store.get(body.get("repo"))
+                model = app.model_of(body.get("model"))
+                if path == "remove":
+                    store.remove(ws.id)
+                    return self.send_json({"ok": True})
+                if path == "rescan":
+                    ws.scan()
+                    ws.meta["files"] = len(ws.repo.files)
+                    ws.save()
+                    return self.send_json(ws.summary())
+                if path == "ask":
+                    q = str(body.get("question", "")).strip()
+                    if not q:
+                        raise ApiError(400, "the question is empty")
+                    if len(q) > 2000:
+                        raise ApiError(400, "the question is too long (2,000 characters max)")
+                    return self.send_json({"job": app.ask(ws, q, model).id})
+                if path == "explain":
+                    return self.send_json({"job": app.explain(ws, str(body.get("path", "")), str(body.get("symbol") or ""), model).id})
+                if path == "docs":
+                    try:
+                        mf = int(body.get("max_files") or 250)
+                    except (TypeError, ValueError):
+                        raise ApiError(400, "max files must be a number")
+                    out = str(body.get("out") or "").strip()
+                    if out:
+                        full = os.path.abspath(os.path.expanduser(out))
+                        if os.path.exists(full) and not os.path.isdir(full):
+                            raise ApiError(400, f"not a folder: {full}")
+                    return self.send_json({"job": app.docs(ws, model, mf, out).id})
+                if path == "clear":
+                    with ws.lock:
+                        ws.meta["turns"] = []
+                        ws.sessions = {}
+                        ws.save()
+                    return self.send_json({"ok": True})
+                if path == "editor":  # open a repository file in VS Code (or the default app) at a line
+                    repo = ws.get_repo()
+                    rel = str(body.get("path", ""))
+                    if rel and rel not in repo.by_path:
+                        raise ApiError(404, "not a source file of this repository")
+                    full = os.path.join(repo.root, rel) if rel else repo.root
+                    try:
+                        line = max(1, int(body.get("line") or 1))
+                    except (TypeError, ValueError):
+                        line = 1
+                    if shutil.which("code"):
+                        cmd = ["code", "--goto", f"{full}:{line}"] if rel else ["code", full]
+                    else:
+                        cmd = ["xdg-open", full]
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    return self.send_json({"ok": True, "with": cmd[0]})
+                if path == "reveal":
+                    d = ws.docs_dir
+                    if not os.path.isdir(d):
+                        raise ApiError(404, "the docs have not been generated yet")
+                    subprocess.Popen(["xdg-open", d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    return self.send_json({"ok": True})
+                raise ApiError(404, "not found")
+            raise ApiError(405, "method not allowed")
+        except ApiError as e:
+            self.send_json({"error": e.msg}, e.code)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def stream(self, jid, start):
+        """Server-sent events: progress lines, then one done/error event."""
+        job = self.app.worker.jobs.get(jid)
+        if not job:
+            raise ApiError(404, "no such job (finished long ago, or the server restarted)")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:  # a reconnecting EventSource says where it got to
+            i = max(start, int(self.headers.get("Last-Event-ID") or 0))
+        except ValueError:
+            i = start
+        while True:
+            with job.cond:
+                while i >= len(job.events) and not job.done:
+                    if not job.cond.wait(timeout=15):
+                        break
+                new, done = job.events[i:], job.done and i + len(job.events[i:]) >= len(job.events)
+            try:
+                if not new and not done:
+                    self.wfile.write(b": keep-alive\n\n")
+                for ev in new:
+                    self.wfile.write(f"id: {i + 1}\ndata: {json.dumps(ev)}\n\n".encode())
+                    i += 1
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            if done:
+                return
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+
+def make_server(port, host="127.0.0.1"):
+    Handler.app = App()
+    for p in [port] + list(range(port + 1, port + 20)) if port else [0]:
+        try:
+            srv = ThreadingHTTPServer((host, p), Handler)
+            srv.daemon_threads = True
+            return srv
+        except OSError:
+            continue
+    sys.exit(f"codeguide-ui: no free port near {port}")
+
+
+def running_instance(port):
+    """(url, token) of a codeguide-ui already serving on this port, else None."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as r:
+            if not (r.headers.get("Server") or "").startswith("codeguide-ui"):
+                return None
+            m = re.search(rb'name="codeguide-token" content="([0-9a-f]+)"', r.read())
+            return (f"http://127.0.0.1:{port}/", m.group(1).decode()) if m else None
+    except OSError:
+        return None
+
+
+def hand_over(url, token, folder):
+    req = urllib.request.Request(url + "api/open", json.dumps({"path": folder}).encode(),
+                                 {"Content-Type": "application/json", "X-Codeguide-Token": token})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return url + f"#repo={json.load(r)['id']}"
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="codeguide-ui", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
+    ap.add_argument("folder", nargs="?", help="a repository to open")
+    ap.add_argument("--port", type=int, default=8766)
+    ap.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    a = ap.parse_args()
+    folder = os.path.abspath(a.folder) if a.folder else None
+    if folder and not os.path.isdir(folder):
+        sys.exit(f"codeguide-ui: not a folder: {a.folder}")
+    other = running_instance(a.port)
+    if other:
+        url = hand_over(*other, folder) if folder else other[0]
+        print(f"codeguide-ui is already running: {url}")
+        if not a.no_browser:
+            webbrowser.open(url)
+        return
+    srv = make_server(a.port)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    if folder:
+        try:
+            url += f"#repo={Handler.app.store.open(folder).id}"
+        except ApiError as e:
+            sys.exit(f"codeguide-ui: {e.msg}")
+    st = server_models()
+    print(f"codeguide-ui running at {url}\n  data: {DATA}\n  LLM server: "
+          + (f"{cg.URL} ({st['loaded'] or 'no model loaded'})" if st["server"] else
+             f"NOT running at {cg.URL}: start it with `llm start` (the map and file views work without it)")
+          + "\n  Ctrl+C to stop", flush=True)
+    if not a.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,160 @@
+{
+ "summary": {
+  "model": "coder",
+  "questions": 0,
+  "answerable_correct": 0,
+  "answerable": 0,
+  "unanswerable_correct": 0,
+  "unanswerable": 0,
+  "hallucinated": 0,
+  "right_file_cited": 0,
+  "citations_all_ok": 0,
+  "retrieved": 0,
+  "retrieved_question_only": 0,
+  "avg_seconds": 0.0,
+  "by_repo": {},
+  "docs": [
+   {
+    "repo": "fixture",
+    "seconds": 0.0,
+    "mentions_total": 96,
+    "unknown_mentions": [
+     "codeguide ask",
+     "codeguide chat",
+     "coder"
+    ],
+    "tripwires": []
+   },
+   {
+    "repo": "gguf",
+    "seconds": 0.0,
+    "mentions_total": 100,
+    "unknown_mentions": [
+     "codeguide ask",
+     "codeguide chat",
+     "coder"
+    ],
+    "tripwires": []
+   },
+   {
+    "repo": "setup",
+    "seconds": 106.6,
+    "mentions_total": 166,
+    "unknown_mentions": [
+     "codeguide ask",
+     "codeguide chat"
+    ],
+    "tripwires": []
+   }
+  ]
+ },
+ "results": [],
+ "docs": [
+  {
+   "repo": "fixture",
+   "seconds": 0.0,
+   "unknown_mentions": [
+    "codeguide ask",
+    "codeguide chat",
+    "coder"
+   ],
+   "tripwires": [],
+   "entry_points": [
+    "ledger/server.py",
+    "ledger/cli.py",
+    "scripts/backup.sh"
+   ],
+   "reading_order": [
+    "README.md",
+    "ledger/config.py",
+    "ledger/storage/db.py",
+    "ledger/storage/entries.py",
+    "ledger/api/routes.py",
+    "ledger/billing/splits.py",
+    "ledger/sync/worker.py"
+   ],
+   "commands": [
+    "make run",
+    "make test",
+    "make lint",
+    "lumen",
+    "npm run dev",
+    "npm run build"
+   ],
+   "mentions_total": 96
+  },
+  {
+   "repo": "gguf",
+   "seconds": 0.0,
+   "unknown_mentions": [
+    "codeguide ask",
+    "codeguide chat",
+    "coder"
+   ],
+   "tripwires": [],
+   "entry_points": [
+    "examples/reader.py",
+    "examples/writer.py",
+    "gguf/scripts/gguf_dump.py",
+    "gguf/scripts/gguf_editor_gui.py",
+    "gguf/scripts/gguf_set_metadata.py",
+    "gguf/scripts/gguf_new_metadata.py"
+   ],
+   "reading_order": [
+    "README.md",
+    "gguf/__init__.py",
+    "gguf/constants.py",
+    "gguf/gguf_reader.py",
+    "gguf/gguf_writer.py",
+    "examples/reader.py",
+    "examples/writer.py"
+   ],
+   "commands": [
+    "pip install gguf",
+    "pip install gguf[gui]",
+    "pip install --editable .",
+    "python -m unittest discover ./gguf-py -v",
+    "gguf-dump",
+    "gguf-editor-gui"
+   ],
+   "mentions_total": 100
+  },
+  {
+   "repo": "setup",
+   "seconds": 106.6,
+   "unknown_mentions": [
+    "codeguide ask",
+    "codeguide chat"
+   ],
+   "tripwires": [],
+   "entry_points": [
+    "bin/llm",
+    "bin/claude-local",
+    "bin/llm-doctor",
+    "projects/doc-chat/docchat",
+    "projects/doc-chat/docchat-ui",
+    "projects/commit-writer/git-ai-commit"
+   ],
+   "reading_order": [
+    "README.md",
+    "docs/HOW-TO-USE.md",
+    "docs/HOW-IT-WORKS.md",
+    "bin/llm",
+    "projects/doc-chat/docchat",
+    "projects/query-builder/qbuild",
+    "projects/commit-writer/git-ai-commit"
+   ],
+   "commands": [
+    "llm start",
+    "llm serve coder -c 131072",
+    "llm doctor",
+    "llm doctor --fix",
+    "git ai-commit --install-hook",
+    "git ai-commit",
+    "llm test",
+    "llm test ~/Pictures/x.png"
+   ],
+   "mentions_total": 166
+  }
+ ]
+}

@@ -1,0 +1,2087 @@
+#!/usr/bin/env python3
+"""codeguide — explain a codebase with the local LLM: an architecture map, module guides, an onboarding guide,
+and questions answered with file:line citations that are checked against the code.
+
+  codeguide map [DIR]                    instant overview, no LLM: languages, structure, entry points, commands,
+                                         dependency diagram (from the real imports)
+  codeguide docs [DIR] [--out OUTDIR]    write README / ARCHITECTURE / MODULES / ONBOARDING / FILES .md
+                                         (file summaries are cached: a rerun only redoes changed files)
+  codeguide ask [DIR] "question"         one question, answered with verified file:line citations
+  codeguide chat [DIR]                   interactive questions with follow-ups
+  codeguide explain FILE[:SYMBOL]        walk through one file, or one function / class in it
+  codeguide diff [DIR] [--base R] [--head R] [--uncommitted]
+                                         explain changes (a branch, a range, uncommitted work): facts from git,
+                                         an explanation whose every cited line is checked against the diff
+
+Works on git repositories (respects .gitignore) and plain folders. Python, JavaScript/TypeScript, Go, Rust,
+C/C++, Java/Kotlin, shell and more: symbols and imports are read without an LLM; the model only describes.
+Needs the local server (`llm start`). Python standard library only.
+"""
+import argparse, ast, fnmatch, hashlib, json, math, os, re, subprocess, sys, time, unicodedata, urllib.error, urllib.request
+from collections import Counter, defaultdict
+
+URL = f"http://{os.environ.get('LLM_HOST', '127.0.0.1')}:{os.environ.get('LLM_PORT', '8080')}"
+CACHE = os.path.expanduser(os.environ.get("CODEGUIDE_CACHE", "~/.cache/codeguide"))
+VERSION = "1"
+MAX_FILE_BYTES = 400_000      # bigger files are generated or data, not code to explain
+FULL_TEXT = 6_000             # files up to this size are summarised from their full text, bigger ones from a skeleton
+BATCH_CHARS = 22_000          # characters of code per summarising request (several small files per request)
+ASK_BUDGET = int(os.environ.get("CODEGUIDE_ASK_BUDGET", 18_000))  # characters of code shown per question (30k: same accuracy, slower)
+MAP_BUDGET = 9_000            # characters of "repo map" (file + one-line summary) per question
+ENUM_LIMIT = 400              # JSON-schema enums of paths up to this size (grammar-enforced: no invented paths)
+ATTEMPTS = 3
+B, G, R, Y, D, N = ("\033[1m", "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m") if sys.stdout.isatty() \
+    else ("",) * 6
+
+LANGS = {".py": "Python", ".pyi": "Python", ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+         ".jsx": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript", ".go": "Go", ".rs": "Rust",
+         ".c": "C", ".h": "C/C++ header", ".cc": "C++", ".cpp": "C++", ".cxx": "C++", ".hpp": "C/C++ header",
+         ".hh": "C/C++ header", ".cu": "CUDA", ".m": "Objective-C", ".mm": "Objective-C", ".java": "Java",
+         ".kt": "Kotlin", ".swift": "Swift", ".rb": "Ruby", ".php": "PHP", ".cs": "C#", ".scala": "Scala",
+         ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell", ".fish": "Shell", ".lua": "Lua", ".sql": "SQL",
+         ".html": "HTML", ".css": "CSS", ".scss": "CSS", ".vue": "Vue", ".svelte": "Svelte", ".md": "Markdown",
+         ".rst": "reStructuredText", ".txt": "Text", ".toml": "TOML", ".yaml": "YAML", ".yml": "YAML",
+         ".json": "JSON", ".ini": "INI", ".cfg": "INI", ".cmake": "CMake", ".metal": "Metal", ".comp": "GLSL",
+         ".glsl": "GLSL", ".proto": "Protobuf", ".gradle": "Gradle", ".dart": "Dart", ".ex": "Elixir", ".zig": "Zig"}
+NAMED = {"Makefile": "Make", "makefile": "Make", "GNUmakefile": "Make", "Dockerfile": "Docker",
+         "CMakeLists.txt": "CMake", "Justfile": "Make", "Rakefile": "Ruby", "Gemfile": "Ruby"}
+CODE = {"Python", "JavaScript", "TypeScript", "Go", "Rust", "C", "C++", "C/C++ header", "CUDA", "Objective-C", "Java",
+        "Kotlin", "Swift", "Ruby", "PHP", "C#", "Scala", "Shell", "Lua", "SQL", "Vue", "Svelte", "Metal", "GLSL",
+        "Dart", "Elixir", "Zig"}
+SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", "env", ".env", ".tox", ".nox",
+             ".mypy_cache", ".pytest_cache", ".ruff_cache", ".idea", ".vscode", "dist", "build", "target", "out",
+             ".next", ".nuxt", ".cache", "coverage", ".gradle", ".terraform", "site-packages"}
+VENDOR_DIRS = {"vendor", "third_party", "third-party", "thirdparty", "external", "deps", "extern"}
+SKIP_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock",
+              "Pipfile.lock", "composer.lock", "go.sum", "Gemfile.lock"}
+ROLES = ["entry point", "core logic", "library / helpers", "interface / API", "data model", "configuration",
+         "tests", "build / tooling", "documentation", "script", "data"]
+
+
+# ── scanning ────────────────────────────────────────────────────────────────
+class File:
+    __slots__ = ("path", "lang", "text", "lines", "sha", "symbols", "imports", "deps", "summary", "role", "key_symbols")
+
+    def __init__(self, path, lang, text):
+        self.path, self.lang, self.text = path, lang, text
+        self.lines = text.split("\n")
+        self.sha = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+        self.symbols, self.imports, self.deps = [], [], set()   # symbols: (name, kind, start, end), 1-based lines
+        self.summary, self.role, self.key_symbols = "", "", []
+
+
+def is_vendored(rel):
+    return any(p.lower() in VENDOR_DIRS for p in rel.split("/")[:-1])
+
+
+def lang_of(rel, head):
+    name = os.path.basename(rel)
+    if name in NAMED:
+        return NAMED[name]
+    ext = os.path.splitext(name)[1].lower()
+    if ext in LANGS:
+        return LANGS[ext]
+    if not ext and head.startswith("#!"):  # scripts without an extension (bin/tool)
+        first = head.split("\n", 1)[0]
+        if "python" in first:
+            return "Python"
+        if re.search(r"\b(ba|z|fi)?sh\b", first):
+            return "Shell"
+        if "node" in first:
+            return "JavaScript"
+    return None
+
+
+def list_paths(root, include_vendored, _depth=0):
+    """Repository-relative paths: git's view (tracked + untracked, minus ignored) or a filtered walk.
+    Git submodules (and nested repositories) are listed as one entry by git: their files are listed too."""
+    try:
+        r = subprocess.run(["git", "-C", root, "ls-files", "-co", "--exclude-standard", "-z"], capture_output=True,
+                           timeout=60)
+        top = subprocess.run(["git", "-C", root, "rev-parse", "--show-prefix"], capture_output=True, text=True)
+        if r.returncode == 0 and top.returncode == 0:
+            out = []
+            for p in r.stdout.decode("utf-8", "replace").split("\0"):
+                if not p or (not include_vendored and is_vendored(p)) or set(p.split("/")[:-1]) & SKIP_DIRS:
+                    continue
+                sub = os.path.join(root, p.rstrip("/"))
+                if os.path.isdir(sub) and not os.path.islink(sub):  # a submodule or nested repository
+                    if _depth < 3 and os.path.exists(os.path.join(sub, ".git")):
+                        inner, _ = list_paths(sub, include_vendored, _depth + 1)
+                        out += [f"{p.rstrip('/')}/{q}" for q in inner]
+                    continue  # (an uninitialised submodule is an empty folder: nothing to read)
+                out.append(p)
+            return sorted(out), True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    out = []
+    for d, dirs, names in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".") and
+                         (include_vendored or x.lower() not in VENDOR_DIRS))
+        out += [os.path.relpath(os.path.join(d, n), root).replace(os.sep, "/") for n in sorted(names)
+                if not n.startswith(".")]
+    return out, False
+
+
+def scan(root, include_vendored=False, exclude=()):
+    """Read every text source file once: language, symbols, imports; then resolve imports to repo files.
+    `exclude`: glob patterns of repository paths to leave out (e.g. "generated/*")."""
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        sys.exit(f"codeguide: not a folder: {root}")
+    paths, is_git = list_paths(root, include_vendored)
+    paths = [p for p in paths if not any(fnmatch.fnmatch(p, pat) or p.startswith(pat.rstrip("*/") + "/") for pat in exclude)]
+    files, skipped = [], Counter()
+    for rel in paths:
+        full = os.path.join(root, rel)
+        name = os.path.basename(rel)
+        if name in SKIP_FILES or name.endswith((".min.js", ".min.css", ".map")):
+            skipped["lockfiles / minified"] += 1
+            continue
+        try:
+            if not os.path.isfile(full) or os.path.islink(full):
+                continue
+            size = os.path.getsize(full)
+            if size > MAX_FILE_BYTES:
+                skipped["over 400 KB"] += 1
+                continue
+            with open(full, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if b"\0" in raw[:8192]:
+            skipped["binary"] += 1
+            continue
+        text = raw.decode("utf-8", "replace").replace("\r\n", "\n")
+        lang = lang_of(rel, text[:200])
+        if not lang:
+            skipped["other formats"] += 1
+            continue
+        lines = text.count("\n") + 1
+        if lang == "JSON" and size > 16_000:
+            skipped["data files"] += 1
+            continue
+        if lang in CODE and len(text) / lines > 300:
+            skipped["lockfiles / minified"] += 1
+            continue
+        files.append(File(rel, lang, text))
+    if not files:
+        sys.exit(f"codeguide: no source files found in {root}")
+    for f in files:
+        extract(f)
+    resolve(files, root)
+    return Repo(root, files, is_git, skipped)
+
+
+# ── symbols and imports (no LLM) ─────────────────────────────────────────────
+DEF_PATTERNS = {
+    "JavaScript": [(r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)", "function"),
+                   (r"^\s*(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)", "class"),
+                   (r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>", "function"),
+                   (r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{2,})\s*=", "constant")],
+    "Go": [(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)", "function"), (r"^type\s+([A-Za-z_]\w*)\s+(?:struct|interface)", "type"),
+           (r"^\s*(?:const|var)\s+([A-Z]\w*)\s*=", "constant")],
+    "Rust": [(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)", "function"),
+             (r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|union)\s+([A-Za-z_]\w*)", "type"),
+             (r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:<>, ]+\s+for\s+)?([A-Za-z_]\w*)", "impl"),
+             (r"^\s*(?:pub\s+)?const\s+([A-Z][A-Z0-9_]+)\s*:", "constant")],
+    "C": [(r"^(?!\s*(?:if|for|while|switch|return|else|do)\b)[A-Za-z_][\w\s\*:&<>,]*?[\s\*&]([A-Za-z_]\w*)\s*\([^;{]*\)\s*(?:const\s*)?\{?\s*$", "function"),
+          (r"^\s*(?:typedef\s+)?(?:struct|enum|union|class)\s+([A-Za-z_]\w*)\s*(?:final\s*)?(?::[^{]*)?\{", "type"),
+          (r"^#define\s+([A-Z][A-Z0-9_]{2,})\b", "constant")],
+    "Java": [(r"^\s*(?:public|private|protected|static|final|abstract|\s)*(?:class|interface|enum|record)\s+([A-Za-z_]\w*)", "class"),
+             (r"^\s*(?:public|private|protected|static|final|synchronized|\s)+[\w<>\[\], ]+\s+([a-z]\w*)\s*\([^;]*\)\s*(?:throws [\w, ]+)?\{?\s*$", "function"),
+             (r"^\s*(?:(?:private|public|internal|suspend|override|open)\s+)*fun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?([A-Za-z_]\w*)", "function")],
+    "Shell": [(r"^\s*(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\)\s*\{?", "function"),
+              (r"^\s*function\s+([A-Za-z_][\w-]*)\s*\{?", "function"),
+              (r"^([A-Z][A-Z0-9_]{2,})=", "constant")],
+    "Ruby": [(r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?]?)", "function"), (r"^\s*(?:class|module)\s+([A-Z]\w*)", "class")],
+    "PHP": [(r"^\s*(?:public|private|protected|static|\s)*function\s+([A-Za-z_]\w*)", "function"),
+            (r"^\s*(?:abstract\s+|final\s+)?class\s+([A-Za-z_]\w*)", "class")],
+    "Lua": [(r"^\s*(?:local\s+)?function\s+([\w.:]+)", "function")],
+    "Make": [(r"^([A-Za-z0-9][\w.\-]*)\s*:(?!=)", "target")],
+}
+for _alias, _src in (("TypeScript", "JavaScript"), ("Vue", "JavaScript"), ("Svelte", "JavaScript"), ("C++", "C"),
+                     ("C/C++ header", "C"), ("CUDA", "C"), ("Objective-C", "C"), ("Kotlin", "Java"), ("C#", "Java"),
+                     ("Scala", "Java"), ("Swift", "Java"), ("Dart", "Java"), ("Metal", "C"), ("GLSL", "C")):
+    DEF_PATTERNS[_alias] = DEF_PATTERNS[_src]
+DEF_RE = {lang: [(re.compile(p), k) for p, k in pats] for lang, pats in DEF_PATTERNS.items()}
+IMPORT_RE = {
+    "JavaScript": re.compile(r"""(?:import\s+(?:[^'"]*?\s+from\s+)?|require\(\s*|import\(\s*|export\s+[^'"]*?\s+from\s+)['"]([^'"]+)['"]"""),
+    "C": re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M),
+    "Go": re.compile(r'^\s*(?:import\s+)?(?:[\w.]+\s+)?"([\w./\-]+)"\s*$', re.M),
+    "Rust": re.compile(r"^\s*(?:pub\s+)?(?:mod\s+(\w+)\s*;|use\s+crate::([\w:]+))", re.M),
+    "Shell": re.compile(r"^\s*(?:source|\.)\s+[\"']?([\w./${}\-]+)", re.M),
+    "Java": re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+)", re.M),
+}
+for _alias, _src in (("TypeScript", "JavaScript"), ("Vue", "JavaScript"), ("Svelte", "JavaScript"), ("C++", "C"),
+                     ("C/C++ header", "C"), ("CUDA", "C"), ("Objective-C", "C"), ("Kotlin", "Java"), ("Metal", "C")):
+    IMPORT_RE[_alias] = IMPORT_RE[_src]
+
+
+NOT_NAMES = {"if", "for", "while", "switch", "return", "sizeof", "class", "function", "struct", "enum", "interface",
+             "new", "else", "case", "do", "try", "catch", "throw", "delete", "public", "private", "static", "const"}
+
+
+def extract(f):
+    if f.lang == "Python":
+        try:
+            tree = ast.parse(f.text)
+        except (SyntaxError, ValueError):
+            tree = None
+        if tree is not None:
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    kind = "class" if isinstance(node, ast.ClassDef) else "function"
+                    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                    f.symbols.append((node.name, kind, start, node.end_lineno or node.lineno))
+                    if kind == "class":
+                        for sub in node.body:
+                            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                f.symbols.append((f"{node.name}.{sub.name}", "method", sub.lineno, sub.end_lineno or sub.lineno))
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for t in targets:
+                        if isinstance(t, ast.Name) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", t.id):
+                            f.symbols.append((t.id, "constant", node.lineno, node.end_lineno or node.lineno))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    f.imports += [(0, a.name) for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    base = node.module or ""
+                    f.imports += [(node.level, f"{base}.{a.name}" if base else a.name) for a in node.names]
+                    f.imports.append((node.level, base))
+            return
+    pats = DEF_RE.get(f.lang)
+    if pats:
+        found = []
+        for i, line in enumerate(f.lines, 1):
+            if len(line) > 400:
+                continue
+            for rx, kind in pats:
+                m = rx.match(line)
+                if m and m.group(1) not in NOT_NAMES:
+                    found.append([m.group(1), kind, i, i])
+                    break
+        for k, s in enumerate(found):  # a definition runs until the next one starts
+            nxt = found[k + 1][2] - 1 if k + 1 < len(found) else len(f.lines)
+            s[3] = max(s[2], nxt if s[1] != "constant" else s[2])
+        f.symbols = [tuple(s) for s in found]
+    rx = IMPORT_RE.get(f.lang)
+    if rx:
+        for m in rx.finditer(f.text):
+            val = next((g for g in m.groups() if g), None)
+            if val:
+                f.imports.append((0, val))
+
+
+class Repo:
+    def __init__(self, root, files, is_git, skipped):
+        self.root, self.files, self.is_git, self.skipped = root, files, is_git, skipped
+        self.by_path = {f.path: f for f in files}
+        self.name = os.path.basename(root.rstrip("/")) or root
+        self._words = None
+        self._text = None
+        self.modules = group_modules(files)
+        self.module_of = {f.path: m for m, fs in self.modules.items() for f in fs}
+
+    @property
+    def words(self):
+        """Every identifier-like word in the repository: names the docs mention must be among them."""
+        if self._words is None:
+            self._words = set()
+            for f in self.files:
+                self._words.update(re.findall(r"[A-Za-z_][\w$\-]*", f.text))
+                self._words.update(re.split(r"[/.]", f.path))
+        return self._words
+
+    def contains(self, s):
+        """Does this exact text appear anywhere in the repository? (route strings, default paths, URLs…)"""
+        if self._text is None:
+            self._text = "\n".join(f.text for f in self.files)
+        return s in self._text
+
+    def module_edges(self):
+        edges = Counter()
+        for f in self.files:
+            for d in f.deps:
+                a, b = self.module_of[f.path], self.module_of.get(d)
+                if b and a != b:
+                    edges[(a, b)] += 1
+        return edges
+
+    def importance(self):
+        """In-degree (how many files use it) + entry points + size: which files to read first."""
+        used = Counter(d for f in self.files for d in f.deps)
+        entries = {e["path"] for e in entry_points(self)}
+        score = {}
+        for f in self.files:
+            s = 3 * used[f.path] + (6 if f.path in entries else 0) + min(len(f.symbols), 30) / 5
+            if f.lang not in CODE:
+                s -= 2 if f.lang != "Markdown" or "/" in f.path else -4  # the top-level README is worth reading
+            if re.search(r"(^|/)(tests?|spec|__tests__)/|(^|/)test_|_test\.\w+$|\.spec\.\w+$", f.path):
+                s -= 3
+            score[f.path] = s
+        return score
+
+
+def resolve(files, root):
+    """Turn import strings into repo-internal file dependencies (external libraries are ignored)."""
+    by_path = {f.path: f for f in files}
+    py_mod = {}
+    for f in files:
+        if f.lang == "Python" and f.path.endswith(".py"):
+            parts = f.path[:-3].split("/")
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            for k in range(len(parts)):  # a.b.c, b.c, c: imports are written relative to some source root
+                py_mod.setdefault(".".join(parts[k:]), []).append(f.path)
+    go_module = None
+    for f in files:
+        if os.path.basename(f.path) == "go.mod":
+            m = re.search(r"^module\s+(\S+)", f.text, re.M)
+            if m:
+                go_module = (os.path.dirname(f.path), m.group(1))
+    basenames = defaultdict(list)
+    for f in files:
+        basenames[os.path.basename(f.path)].append(f.path)
+    dirs = defaultdict(list)
+    for f in files:
+        dirs[os.path.dirname(f.path)].append(f.path)
+
+    def pick(cands, near):
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        return min(cands, key=lambda p: (-len(os.path.commonprefix([p, near])), len(p)))
+
+    for f in files:
+        here = os.path.dirname(f.path)
+        for level, name in f.imports:
+            target = None
+            if f.lang == "Python":
+                if level:
+                    base = here.split("/") if here else []
+                    base = base[:len(base) - (level - 1)] if level > 1 else base
+                    full = ".".join([p for p in base if p] + ([name] if name else []))
+                    target = pick(py_mod.get(full, []), f.path)
+                elif name:
+                    target = pick(py_mod.get(name, []), f.path)
+            elif f.lang in ("JavaScript", "TypeScript", "Vue", "Svelte"):
+                if name.startswith("."):
+                    base = os.path.normpath(os.path.join(here, name)).replace(os.sep, "/")
+                    for cand in [base] + [base + e for e in (".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".vue")] + \
+                                [f"{base}/index{e}" for e in (".js", ".ts", ".tsx", ".jsx")]:
+                        if cand in by_path:
+                            target = cand
+                            break
+            elif f.lang in ("C", "C++", "C/C++ header", "CUDA", "Objective-C", "Metal"):
+                cand = os.path.normpath(os.path.join(here, name)).replace(os.sep, "/")
+                target = cand if cand in by_path else pick(basenames.get(os.path.basename(name), []), f.path)
+            elif f.lang == "Go" and go_module and name.startswith(go_module[1]):
+                sub = os.path.join(go_module[0], name[len(go_module[1]):].strip("/")).strip("/")
+                for p in dirs.get(sub, []):
+                    if p.endswith(".go") and p != f.path:
+                        f.deps.add(p)
+            elif f.lang == "Rust":
+                parts = name.split("::")
+                for cand in (f"{here}/{parts[0]}.rs", f"{here}/{parts[0]}/mod.rs", f"src/{parts[0]}.rs", f"src/{parts[0]}/mod.rs"):
+                    if cand.lstrip("/") in by_path:
+                        target = cand.lstrip("/")
+                        break
+            elif f.lang == "Shell" and "$" not in name:
+                cand = os.path.normpath(os.path.join(here, name)).replace(os.sep, "/")
+                target = cand if cand in by_path else None
+            elif f.lang in ("Java", "Kotlin"):
+                target = pick(py_mod.get(name, []) or basenames.get(name.split(".")[-1] + (".java" if f.lang == "Java" else ".kt"), []), f.path)
+            if target and target != f.path:
+                f.deps.add(target)
+
+
+def group_modules(files):
+    """Modules = top-level folders; a folder holding most of the code (src/, the package) is split one level down."""
+    groups = defaultdict(list)
+    for f in files:
+        parts = f.path.split("/")
+        groups[parts[0] if len(parts) > 1 else "(root)"].append(f)
+    total = len(files)
+    for _ in range(4):  # split again while a module is still too big (ggml/ → ggml/src → ggml/src/ggml-cuda …)
+        changed = False
+        for key in list(groups):
+            fs = groups[key]
+            depth = key.count("/") + 1
+            subdirs = {f.path.split("/")[depth] for f in fs if f.path.count("/") > depth}
+            big = (len(fs) >= 12 and len(fs) >= total * 0.4) or len(fs) > 150
+            useful = len(subdirs) <= 12 or len(fs) / len(subdirs) >= 10  # a few real parts, not 30 tiny examples
+            if key != "(root)" and len(subdirs) >= 2 and big and useful:
+                del groups[key]
+                for f in fs:
+                    parts = f.path.split("/")
+                    groups["/".join(parts[:depth + 1]) if len(parts) > depth + 1 else key].append(f)
+                changed = True
+        if not changed:
+            break
+    return dict(sorted(groups.items(), key=lambda kv: (kv[0] == "(root)", kv[0])))
+
+
+# ── facts found without an LLM: entry points, commands, git activity ────────────
+def entry_points(repo):
+    out, seen = [], set()
+
+    def add(path, why):
+        if path not in seen:
+            seen.add(path)
+            out.append({"path": path, "why": why})
+    for f in repo.files:
+        base = os.path.basename(f.path)
+        if f.lang == "Python" and re.search(r"^if\s+__name__\s*==\s*['\"]__main__['\"]", f.text, re.M):
+            add(f.path, "runs as a script (`if __name__ == \"__main__\"`)")
+        elif f.lang == "Python" and base == "__main__.py":
+            add(f.path, "`python -m` entry point")
+        elif f.lang == "Go" and re.search(r"^package main\b", f.text, re.M) and re.search(r"^func main\(", f.text, re.M):
+            add(f.path, "Go `main` package")
+        elif f.lang == "Rust" and (f.path.endswith("src/main.rs") or "/src/bin/" in f.path):
+            add(f.path, "Rust binary")
+        elif f.lang in ("C", "C++", "CUDA") and re.search(r"^\s*int\s+main\s*\(", f.text, re.M):
+            add(f.path, "C/C++ `main()`")
+        elif f.text.startswith("#!") and ("." not in base or os.access(os.path.join(repo.root, f.path), os.X_OK)):
+            add(f.path, "executable script (" + f.text.split("\n", 1)[0][2:].strip() + ")")
+    for f in repo.files:
+        base = os.path.basename(f.path)
+        if base == "package.json":
+            try:
+                pj = json.loads(f.text)
+            except ValueError:
+                continue
+            for v in ([pj["main"]] if isinstance(pj.get("main"), str) else []) + \
+                     (list(pj["bin"].values()) if isinstance(pj.get("bin"), dict) else [pj["bin"]] if isinstance(pj.get("bin"), str) else []):
+                p = os.path.normpath(os.path.join(os.path.dirname(f.path), v)).replace(os.sep, "/")
+                if p in repo.by_path:
+                    add(p, f"named in {f.path}")
+        elif base in ("pyproject.toml", "setup.cfg"):
+            for mod, func in re.findall(r"^\s*[\w\-]+\s*=\s*[\"']?([\w.]+):(\w+)", f.text, re.M):
+                for cand in (mod.replace(".", "/") + ".py", "src/" + mod.replace(".", "/") + ".py",
+                             mod.replace(".", "/") + "/__init__.py"):
+                    if cand in repo.by_path:
+                        add(cand, f"console script `{func}` in {f.path}")
+    return out
+
+
+def commands(repo):
+    """Run / test / build commands the repository itself documents (Makefile, package.json, pyproject, README)."""
+    cmds = []
+
+    def add(cmd, src):
+        cmd = cmd.strip()
+        if cmd and len(cmd) < 160 and cmd not in [c["command"] for c in cmds]:
+            cmds.append({"command": cmd, "source": src})
+    for f in repo.files:
+        base = os.path.basename(f.path)
+        if base in ("Makefile", "makefile", "GNUmakefile", "Justfile") and f.path.count("/") <= 1:
+            for t in re.findall(r"^([A-Za-z][\w\-]*)\s*:(?!=)", f.text, re.M)[:12]:
+                if t not in (".PHONY", "all"):
+                    add(("make " if base != "Justfile" else "just ") + t, f.path)
+        elif base == "package.json" and f.path.count("/") <= 1:
+            try:
+                scripts = json.loads(f.text).get("scripts", {})
+            except ValueError:
+                scripts = {}
+            for k in list(scripts)[:12]:
+                add(f"npm run {k}", f.path)
+        elif base == "pyproject.toml":
+            for name in re.findall(r"^\s*([\w\-]+)\s*=\s*[\"'][\w.]+:\w+", f.text, re.M)[:6]:
+                add(name, f.path)
+    for f in repo.files:  # shell commands shown in READMEs and guides
+        if f.lang == "Markdown" and f.path.count("/") <= 2:
+            for lang, block in code_blocks(f.text):
+                if lang not in ("", "bash", "sh", "shell", "console", "fish", "zsh", "text", "terminal"):
+                    continue
+                joined = []
+                for line in block:  # commands continued with a trailing backslash
+                    if joined and joined[-1].rstrip().endswith("\\"):
+                        joined[-1] = joined[-1].rstrip()[:-1].rstrip() + " " + line.strip()
+                    else:
+                        joined.append(line)
+                for line in joined:
+                    line = re.sub(r"^\s*\$\s*", "", line).split("  #")[0].strip()
+                    if re.match(r"^(?:make|npm|yarn|pnpm|python3?|pip|uv|poetry|pytest|cargo|go|docker|cmake|\./|bash|sh|llm|git|just|node)\b", line):
+                        add(line, f.path)
+            if len(cmds) > 40:
+                break
+    return cmds[:40]
+
+
+def code_blocks(text):
+    """(language, lines) of each fenced code block in Markdown."""
+    out, lang, buf = [], None, []
+    for line in text.split("\n"):
+        m = re.match(r"^\s*(```|~~~)\s*([\w+\-]*)", line)
+        if m:
+            if lang is None:
+                lang, buf = m.group(2).lower(), []
+            else:
+                out.append((lang, buf))
+                lang = None
+        elif lang is not None:
+            buf.append(line)
+    return out
+
+
+def git_activity(repo, months=6, top=10):
+    if not repo.is_git:
+        return []
+    try:
+        r = subprocess.run(["git", "-C", repo.root, "log", f"--since={months}.months", "--name-only", "--pretty=format:"],
+                           capture_output=True, text=True, timeout=60)
+        prefix = subprocess.run(["git", "-C", repo.root, "rev-parse", "--show-prefix"], capture_output=True, text=True).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    counts = Counter()
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith(prefix):
+            p = line[len(prefix):]
+            if p in repo.by_path:
+                counts[p] += 1
+    common = counts.most_common(top)
+    return common if common and common[0][1] >= 3 else []  # one commit per file says nothing about where work happens
+
+
+# ── diagrams ───────────────────────────────────────────────────────────────────
+def mermaid_modules(repo, limit=16):
+    """Module dependency diagram built from the real imports (always matches the code)."""
+    edges = repo.module_edges()
+    deg = Counter()
+    for (a, b), n in edges.items():
+        deg[a] += n
+        deg[b] += n
+    mods = [m for m in repo.modules if deg[m] or len(repo.modules) <= limit]
+    mods = sorted(mods, key=lambda m: -(deg[m] * 2 + len(repo.modules[m])))[:limit]
+    ids = {m: f"m{i}" for i, m in enumerate(mods)}
+    lines = ["flowchart LR"]
+    for m in mods:
+        label = m.replace('"', "'")
+        n = len(repo.modules[m])
+        lines.append(f'    {ids[m]}["{label}<br/><small>{n} file{"s" * (n != 1)}</small>"]')
+    for (a, b), n in sorted(edges.items(), key=lambda kv: -kv[1]):
+        if a in ids and b in ids:
+            lines.append(f"    {ids[a]} -->{f'|{n}|' if n > 1 else ''} {ids[b]}")
+    hidden = len(repo.modules) - len(mods)
+    if hidden > 0:
+        lines.append(f'    more["… {hidden} more modules"]')
+    return "\n".join(lines)
+
+
+# ── the LLM ──────────────────────────────────────────────────────────────────
+TIMINGS = []
+
+
+class ContextTooBig(Exception):
+    pass
+
+
+def pick_model(requested):
+    if requested:
+        return requested
+    try:
+        data = json.load(urllib.request.urlopen(URL + "/models", timeout=5))["data"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError):
+        sys.exit(f"codeguide: no local LLM server at {URL}. Start it with: llm start")
+    loaded = [m["id"] for m in data if m.get("status", {}).get("value", "loaded") == "loaded"]
+    return loaded[0] if loaded else "coder"
+
+
+def ask_json(model, messages, schema, max_tokens=1500):
+    body = {"model": model, "temperature": 0.2, "max_tokens": max_tokens, "messages": messages,
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
+            "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}}
+    req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=1200) as r:
+            reply = json.load(r)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")
+        if "context" in detail.lower() and ("exceed" in detail.lower() or "size" in detail.lower()):
+            raise ContextTooBig()
+        sys.exit(f"codeguide: server error {e.code}: {detail[:200]}")
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"codeguide: cannot reach {URL} ({e}). Start the server with: llm start")
+    if "timings" in reply:
+        TIMINGS.append(reply["timings"])
+    text = reply["choices"][0]["message"]["content"] or ""
+    try:
+        return json.loads(text), text
+    except ValueError:
+        return None, text
+
+
+def path_field(paths):
+    """A JSON-schema string restricted to real paths when the list is small enough: the grammar then makes an
+    invented path impossible. Bigger repos fall back to a free string that is checked afterwards."""
+    paths = sorted(set(paths))
+    return {"type": "string", "enum": paths} if 0 < len(paths) <= ENUM_LIMIT else {"type": "string", "maxLength": 300}
+
+
+PROGRESS = None  # optional callback(msg) for other front ends (codeguide-ui); it may raise to cancel the work
+
+
+def progress(msg, end="\n"):
+    if PROGRESS:
+        PROGRESS(re.sub(r"\033\[[\d;]*m", "", msg))
+        return
+    if sys.stderr.isatty():
+        print(f"\r\033[K{D}{msg}{N}", end="" if end != "\n" else "\n", file=sys.stderr, flush=True)
+    elif end == "\n":
+        print(msg, file=sys.stderr, flush=True)
+
+
+# ── checking what the model writes ───────────────────────────────────────────
+def mentions(text):
+    """Names a text presents as code: `backticked` words and path-like words (a/b.ext)."""
+    out = set()
+    for m in re.findall(r"`([^`\n]*)`", text):  # pair every backtick first, then drop what's too short or long:
+        if 2 <= len(m.strip()) <= 80:          # a length limit inside the pattern would pair `a`'s closing
+            out.add(m.strip())                 # backtick with the next opening one ("` will now get `")
+    for m in re.findall(r"(?<![\w/.])((?:[\w.\-]+/)+[\w.\-]+\.[A-Za-z0-9]{1,5})(?![\w/])", text):
+        out.add(m)
+    return out
+
+
+def unknown_mentions(repo, text):
+    """Mentions that appear nowhere in the repository: invented file names, functions, variables."""
+    bad = []
+    for m in mentions(text):
+        core = re.sub(r"\(.*\)$", "", m).strip().rstrip(":;,.").strip()
+        if not core or " " in core.strip() and not re.match(r"^[\w./\-]+$", core.split()[0]):
+            continue  # a phrase or a command line, not a name
+        token = re.sub(r":\d+(?:-\d+)?$", "", core.split()[0])  # `path:12` is a place in a file, not a name
+        if repo.contains(core) or repo.contains(token.strip("'\"")):
+            continue  # it is in the code: a string, a route, a default path
+        if "/" in token:
+            t = token.lstrip("./")
+            if t in repo.by_path or any(p.endswith("/" + t) or p.startswith(t.rstrip("/") + "/") for p in repo.by_path):
+                continue
+            bad.append(m)
+            continue
+        names = [x for x in re.split(r"[.:]+|\(|\)|\[|\]|=|,", token) if x]
+        if all(x in repo.words or not re.match(r"^[A-Za-z_]", x) for x in names):
+            continue
+        bad.append(m)
+    return sorted(set(bad))
+
+
+def norm_code(s):
+    s = unicodedata.normalize("NFKC", s).replace("\t", " ").replace('"', "'").replace("`", "'")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def find_quote(lines, quote, lo=1, hi=None):
+    """First line number (1-based) in [lo, hi] where the quote starts (whitespace-insensitive; may span lines)."""
+    q = norm_code(re.sub(r"^\s*\d+\s*│\s?", "", quote, flags=re.M))
+    parts = [p.strip() for p in re.split(r"\.\.\.|…", q) if p.strip()]  # "a ... b": words skipped in a long line
+    if not parts or len(q) < 3:
+        return None
+    hi = min(hi or len(lines), len(lines))
+    for i in range(max(1, lo), hi + 1):
+        li = norm_code(lines[i - 1])
+        if not li:
+            continue
+        joined = norm_code(" ".join(lines[i - 1:i + 8]))  # a quote spanning several lines must START on line i
+        k = joined.find(parts[0])
+        if not 0 <= k < len(li):
+            continue
+        pos = k + len(parts[0])
+        for p in parts[1:]:
+            pos = joined.find(p, pos)
+            if pos < 0:
+                break
+            pos += len(p)
+        else:
+            return i
+    return None
+
+
+def check_citations(repo, answer, shown_files):
+    """Every citation's quote must be in the cited file near the cited lines. Right quote, wrong lines or
+    wrong file → corrected; nowhere → reported back to the model."""
+    results, bad = [], []
+    for c in answer.get("citations", []):
+        path, quote = c.get("file", ""), c.get("quote", "")
+        start, end = c.get("start_line") or 0, c.get("end_line") or c.get("start_line") or 0
+        res = {"file": path, "start_line": start, "end_line": max(end, start), "quote": quote, "status": "missing",
+               "moved_from": None}
+        f = repo.by_path.get(path) or next((repo.by_path[p] for p in repo.by_path if p.endswith("/" + path)), None)
+        if f:
+            res["file"] = f.path
+            at = find_quote(f.lines, quote, start - 3, end + 3)
+            if at:
+                res["status"] = "ok"
+            else:
+                at = find_quote(f.lines, quote)
+                if at:
+                    res.update(status="ok", moved_from=f"{f.path}:{start}")
+            if at:
+                span = max(0, end - start)
+                res["start_line"], res["end_line"] = (at, at + span) if res["moved_from"] else (start, max(end, start))
+                if res["moved_from"]:
+                    res["end_line"] = at + quote.count("\n") if span > 20 else at + span
+        if res["status"] == "missing":
+            for p in shown_files:
+                g = repo.by_path.get(p)
+                at = g and find_quote(g.lines, quote)
+                if at:
+                    res.update(status="ok", moved_from=f"{path}:{start}", file=p, start_line=at, end_line=at + quote.count("\n"))
+                    break
+        if res["status"] == "missing":
+            bad.append(res)
+        results.append(res)
+    if answer.get("found") and not results:
+        return {"ok": False, "results": [], "feedback": "You answered without citations. Cite 1-4 places: file, lines, "
+                                                        "and a line of code copied exactly."}
+    feedback = "\n".join(f"- The quote {r['quote']!r} is not in {r['file']} (lines {r['start_line']}-{r['end_line']}) or in "
+                         "any file shown. Copy one line of code exactly as it appears, or remove that citation." for r in bad)
+    return {"ok": not bad, "results": results, "feedback": feedback}
+
+
+# ── file summaries (the "map" step), cached by content ─────────────────────────
+def skeleton(f, limit=FULL_TEXT):
+    """What a big file is about without all of it: the header, then every definition line (+ docstring line)."""
+    head = "\n".join(f.lines[:25])
+    out = [head, "…"]
+    for name, kind, start, end in f.symbols:
+        line = f.lines[start - 1].rstrip() if start - 1 < len(f.lines) else name
+        nxt = f.lines[start].strip() if start < len(f.lines) else ""
+        doc = nxt if nxt.startswith(('"""', "'''", "//", "#", "/*", "*")) else ""
+        out.append(f"{line}  [lines {start}-{end}]" + (f"\n    {doc[:140]}" if doc else ""))
+        if sum(map(len, out)) > limit:
+            out.append(f"… ({len(f.symbols)} definitions in total)")
+            break
+    return "\n".join(out)
+
+
+def file_view(f):
+    return f.text if len(f.text) <= FULL_TEXT else skeleton(f)
+
+
+def summary_cache(f, model):
+    return os.path.join(CACHE, "summaries", hashlib.sha1(f"{VERSION}|{model}|{f.path}|{f.sha}".encode()).hexdigest() + ".json")
+
+
+def load_cached_summaries(repo, model):
+    n = 0
+    for f in repo.files:
+        try:
+            with open(summary_cache(f, model)) as fh:
+                d = json.load(fh)
+            f.summary, f.role, f.key_symbols = d["summary"], d["role"], d["key_symbols"]
+            n += 1
+        except (OSError, ValueError, KeyError):
+            pass
+    return n
+
+
+SUMMARY_SYSTEM = """You document source code for developers who are new to a repository.
+For EVERY file given, write:
+- summary: one or two sentences, max 40 words: what the file is for and what it does, concretely (name the main
+  thing it handles; no filler like "This file contains").
+- role: the best fitting role.
+- key_symbols: up to 4 names defined in the file that matter most (copy them exactly), or [] if none.
+Describe only what the code shows: do not add qualities it doesn't have (say "retries 7 times with a 45 s pause",
+not "robust exponential backoff"; don't call things secure, efficient or scalable unless the code makes it explicit)."""
+
+
+def summarise_files(repo, model, files, force=False):
+    """One-line summaries, several files per request; cached per file content, so reruns only redo changes."""
+    for f in files:
+        if trivial(f):
+            f.summary = "Empty file (marks the folder as a Python package)." if f.path.endswith("__init__.py") else "Empty file."
+            f.role, f.key_symbols = "library / helpers", []
+    files = [f for f in files if not trivial(f)]
+    todo = [f for f in files if force or not os.path.exists(summary_cache(f, model))]
+    for f in files:
+        if f not in todo:
+            try:
+                with open(summary_cache(f, model)) as fh:
+                    d = json.load(fh)
+                f.summary, f.role, f.key_symbols = d["summary"], d["role"], d["key_symbols"]
+            except (OSError, ValueError, KeyError):
+                todo.append(f)
+    batches, cur, size = [], [], 0
+    for f in todo:
+        view = file_view(f)
+        if cur and size + len(view) > BATCH_CHARS:
+            batches.append(cur)
+            cur, size = [], 0
+        cur.append(f)
+        size += len(view) + 100
+    if cur:
+        batches.append(cur)
+    t0, done = time.time(), 0
+    for k, batch in enumerate(batches, 1):
+        eta = f", ~{int((time.time() - t0) / done * (len(todo) - done))} s left" if done else ""
+        progress(f"summarising files {done + 1}-{done + len(batch)} of {len(todo)} (cached: {len(files) - len(todo)}){eta}…", end="")
+        _summarise_batch(repo, model, batch)
+        done += len(batch)
+    if batches:
+        progress(f"summarised {len(todo)} files in {time.time() - t0:.0f} s ({len(files) - len(todo)} from the cache)")
+    return len(todo)
+
+
+def _summarise_batch(repo, model, batch, depth=0):
+    paths = [f.path for f in batch]
+    schema = {"type": "object", "required": ["files"], "properties": {"files": {
+        "type": "array", "minItems": len(batch), "maxItems": len(batch), "items": {
+            "type": "object", "required": ["path", "summary", "role", "key_symbols"], "properties": {
+                "path": {"type": "string", "enum": paths}, "summary": {"type": "string", "maxLength": 320},
+                "role": {"type": "string", "enum": ROLES},
+                "key_symbols": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 80}}}}}}}
+    content = "\n\n".join(f"=== FILE {f.path} ({f.lang}, {len(f.lines)} lines"
+                          f"{'; outline only' if len(f.text) > FULL_TEXT else ''}) ===\n{file_view(f)}" for f in batch)
+    try:
+        got, _ = ask_json(model, [{"role": "system", "content": SUMMARY_SYSTEM},
+                                  {"role": "user", "content": content}], schema, max_tokens=180 * len(batch) + 200)
+    except ContextTooBig:
+        got = None
+    items = {it["path"]: it for it in (got or {}).get("files", []) if it.get("path") in paths}
+    missing = [f for f in batch if f.path not in items]
+    for f in batch:
+        it = items.get(f.path)
+        if not it:
+            continue
+        names = {s[0] for s in f.symbols} | {s[0].split(".")[-1] for s in f.symbols}
+        f.summary = it["summary"].strip()
+        f.role = it["role"]
+        f.key_symbols = [s for s in it["key_symbols"] if s in names or s.split(".")[-1] in names][:4]  # only real names
+        os.makedirs(os.path.dirname(summary_cache(f, model)), exist_ok=True)
+        with open(summary_cache(f, model), "w") as fh:
+            json.dump({"path": f.path, "summary": f.summary, "role": f.role, "key_symbols": f.key_symbols}, fh)
+    if missing and depth < 2:  # duplicates or a cut-off reply: try those files again, in smaller groups
+        half = max(1, len(missing) // 2)
+        for i in range(0, len(missing), half):
+            _summarise_batch(repo, model, missing[i:i + half], depth + 1)
+
+
+# ── module guides and the overview ───────────────────────────────────────────
+def cached_call(kind, key, fn):
+    path = os.path.join(CACHE, kind, hashlib.sha1(key.encode()).hexdigest() + ".json")
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        pass
+    out = fn()
+    if out is not None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump(out, fh)
+    return out
+
+
+def trivial(f):
+    """Empty files (package markers, comment-only code): described without the model, never suggested as reading.
+    Any real line counts: a two-line shell script or a re-exporting __init__.py is not empty."""
+    if f.symbols:
+        return False
+    return not any(l.strip() and not (f.lang in CODE and l.strip().startswith(("#", "//"))) for l in f.lines)
+
+
+def describe_file(f):
+    if trivial(f):
+        return f"- {f.path}: (empty file)"
+    syms = ", ".join(s[0] for s in f.symbols if s[1] != "method")[:200]
+    return f"- {f.path} ({f.lang}, {len(f.lines)} lines; {f.role or 'unknown role'}): {f.summary or '(no summary)'}" + \
+           (f" Defines: {syms}." if syms else "")
+
+
+def ask_checked(repo, model, messages, schema, text_fields, max_tokens=1800):
+    """Ask; if free-text fields mention names that exist nowhere in the repository, say which and ask again."""
+    got, raw, unknown = None, "", []
+    for attempt in range(ATTEMPTS):
+        got, raw = ask_json(model, messages, schema, max_tokens)
+        if got is None:
+            messages = messages + [{"role": "assistant", "content": raw[:1500]},
+                                   {"role": "user", "content": "That was cut off or not valid JSON. Answer again, more briefly."}]
+            continue
+        text = " ".join(str(v) for v in walk_strings({k: got.get(k) for k in text_fields}))
+        unknown = unknown_mentions(repo, text)
+        if not unknown:
+            break
+        messages = messages + [{"role": "assistant", "content": raw},
+                               {"role": "user", "content": "These names do not exist anywhere in the repository: "
+                                f"{', '.join(unknown)}. Rewrite without them, naming only files, functions and variables "
+                                "that appear in the material given."}]
+    if got is not None:
+        got["_unverified"] = unknown
+    return got
+
+
+def walk_strings(o):
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, dict):
+        for v in o.values():
+            yield from walk_strings(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from walk_strings(v)
+
+
+MODULE_SYSTEM = """You write the module guide a new developer reads before touching this part of a repository.
+Use only the material given. Name real files and functions (in `backticks`). Be concrete and brief.
+Describe only what the material states: do not add qualities or mechanisms it doesn't mention."""
+
+
+def module_material(repo, name):
+    fs = repo.modules[name]
+    edges = repo.module_edges()
+    uses = sorted({b for (a, b) in edges if a == name})
+    used_by = sorted({a for (a, b) in edges if b == name})
+    text = (f"MODULE `{name}` ({len(fs)} files)\n" + "\n".join(describe_file(f) for f in fs[:50]) +
+            (f"\n… and {len(fs) - 50} more files" if len(fs) > 50 else "") +
+            f"\nIt uses: {', '.join(uses) or 'no other module'}. It is used by: {', '.join(used_by) or 'no other module'}.")
+    return text, uses, used_by
+
+
+def module_guides(repo, model, batch_chars=9_000):
+    """Guides for every module, several modules per request (one request per module was the slowest step)."""
+    names = list(repo.modules)
+    mats = {m: module_material(repo, m) for m in names}
+    batches, cur, size = [], [], 0
+    for m in names:
+        if cur and (size + len(mats[m][0]) > batch_chars or len(cur) >= 6):
+            batches.append(cur)
+            cur, size = [], 0
+        cur.append(m)
+        size += len(mats[m][0])
+    if cur:
+        batches.append(cur)
+    guides = {}
+    for k, batch in enumerate(batches, 1):
+        progress(f"module guides {k}/{len(batches)}: {', '.join(batch)}…", end="")
+        material = "\n\n".join(mats[m][0] for m in batch)
+        out = cached_call("modules", f"{VERSION}|{model}|{material}", lambda: _guides_batch(repo, model, batch, material)) or {}
+        for m in batch:
+            g = dict(out.get(m) or {})
+            real = [f.path for f in repo.modules[m] if not trivial(f)] or [f.path for f in repo.modules[m]]
+            g["key_files"] = [x for x in g.get("key_files", []) if x.get("path") in real]
+            if g.get("start_here") not in real:
+                g["start_here"] = g["key_files"][0]["path"] if g["key_files"] else real[0]
+            g.setdefault("purpose", repo.modules[m][0].summary)
+            g.setdefault("how_it_works", "")
+            g.update(uses=mats[m][1], used_by=mats[m][2])
+            guides[m] = g
+    progress(f"wrote {len(guides)} module guides in {len(batches)} request(s)")
+    return guides
+
+
+def _guides_batch(repo, model, batch, material):
+    paths = [f.path for m in batch for f in repo.modules[m] if not trivial(f)] or [f.path for m in batch for f in repo.modules[m]]
+    schema = {"type": "object", "required": ["modules"], "properties": {"modules": {
+        "type": "array", "minItems": len(batch), "maxItems": len(batch), "items": {
+            "type": "object", "required": ["module", "purpose", "how_it_works", "key_files", "start_here"], "properties": {
+                "module": {"type": "string", "enum": batch},
+                "purpose": {"type": "string", "maxLength": 400},
+                "how_it_works": {"type": "string", "maxLength": 1200},
+                "key_files": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"type": "object", "required": ["path", "why"],
+                              "properties": {"path": path_field(paths), "why": {"type": "string", "maxLength": 200}}}},
+                "start_here": path_field(paths)}}}}}
+    g = ask_checked(repo, model, [{"role": "system", "content": MODULE_SYSTEM},
+                                  {"role": "user", "content": material + "\n\nFor EACH module write: purpose (1-2 sentences), "
+                                   "how_it_works (2-4 sentences: how its files work together), key_files (1-5 of ITS files, each "
+                                   "with why it matters), start_here (one of its files to read first). Skip empty files."}],
+                    schema, ["modules"], max_tokens=700 * len(batch) + 300)
+    if not g:
+        return None
+    out = {x["module"]: x for x in g.get("modules", []) if x.get("module") in batch}
+    for x in out.values():
+        x["_unverified"] = g.get("_unverified", [])
+    return out
+
+
+OVERVIEW_SYSTEM = """You write the architecture overview of a repository for a developer on their first day.
+Use only the material given: summaries of every module and file, entry points and commands found in the repository.
+Name real files and functions in `backticks`. Concrete, no marketing language. Describe only what the material states:
+do not add mechanisms or qualities it doesn't mention (no "exponential", "secure", "scalable" unless stated)."""
+
+
+def overview(repo, model, guides, entries, cmds):
+    readme = next((f for f in repo.files if os.path.basename(f.path).lower() in ("readme.md", "readme.rst", "readme.txt", "readme")
+                   and "/" not in f.path), None)
+    langs = Counter()
+    for f in repo.files:
+        langs[f.lang] += len(f.lines)
+    imp = repo.importance()
+    top = sorted((f for f in repo.files if not trivial(f)), key=lambda f: -imp[f.path])[:ENUM_LIMIT]
+    material = "\n".join([
+        f"REPOSITORY {repo.name}: {len(repo.files)} files; lines by language: " +
+        ", ".join(f"{l} {n:,}" for l, n in langs.most_common(8)),
+        "\nREADME (start):\n" + readme.text[:2500] if readme else "\n(no README)",
+        "\nMODULES:"] + [f"- `{m}` ({len(repo.modules[m])} files): {g.get('purpose', '')} Uses: {', '.join(g.get('uses', [])) or 'none'}."
+                         for m, g in guides.items()] + [
+        "\nENTRY POINTS (found in the code):"] + [f"- {e['path']}: {e['why']}" for e in entries[:20]] + [
+        "\nMOST IMPORTANT FILES:"] + [describe_file(f) for f in top[:40]])
+    schema = {"type": "object", "required": ["one_liner", "summary", "parts", "flow", "entry_points", "reading_order", "commands"],
+              "properties": {
+                  "one_liner": {"type": "string", "maxLength": 200},
+                  "summary": {"type": "string", "maxLength": 900},
+                  "parts": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "required": ["title", "text"],
+                            "properties": {"title": {"type": "string", "maxLength": 60}, "text": {"type": "string", "maxLength": 600}}}},
+                  "flow": {"type": "array", "minItems": 2, "maxItems": 8, "items": {"type": "string", "maxLength": 300}},
+                  "entry_points": {"type": "array", "maxItems": 6, "items": {"type": "object", "required": ["path", "what"],
+                                   "properties": {"path": path_field([e["path"] for e in entries] or [f.path for f in top]),
+                                                  "what": {"type": "string", "maxLength": 200}}}},
+                  "reading_order": {"type": "array", "minItems": 3, "maxItems": 8, "items": {"type": "object", "required": ["path", "why"],
+                                    "properties": {"path": path_field([f.path for f in top]), "why": {"type": "string", "maxLength": 200}}}},
+                  "commands": {"type": "array", "maxItems": 8, "items": {"type": "object", "required": ["command", "what"], "properties": {
+                      "command": {"type": "string", "enum": [c["command"] for c in cmds]} if cmds else {"type": "string", "maxLength": 1},
+                      "what": {"type": "string", "maxLength": 160}}}}}}
+    if not cmds:
+        material += "\n\n(no commands were found in the repository: return commands as an empty list)"
+    else:
+        material += "\n\nCOMMANDS documented in the repository:\n" + "\n".join(f"- {c['command']}  (from {c['source']})" for c in cmds)
+
+    def run():
+        g = ask_checked(repo, model, [{"role": "system", "content": OVERVIEW_SYSTEM},
+                                      {"role": "user", "content": material + "\n\nWrite: one_liner (what this repository is), summary "
+                                       "(3-5 sentences), parts (the main parts of the architecture, one short paragraph each), flow "
+                                       "(what happens, step by step, when the main entry point runs or a request comes in), "
+                                       "entry_points, reading_order (4-8 files a newcomer should read, in order, each with why), "
+                                       "commands (how to run, test and build, chosen from the list)."}],
+                        schema, ["one_liner", "summary", "parts", "flow", "entry_points", "reading_order"], max_tokens=2500)
+        if g:
+            for k in ("entry_points", "reading_order"):
+                g[k] = [x for x in g[k] if x["path"] in repo.by_path]
+            known = {c["command"] for c in cmds}
+            g["commands"] = [c for c in g["commands"] if c["command"] in known]
+        return g
+    return cached_call("overview", f"{VERSION}|{model}|{material}", run) or {}
+
+
+# ── writing the docs ───────────────────────────────────────────────────────────
+def write_docs(repo, model, out, max_files):
+    t0 = time.time()
+    imp = repo.importance()
+    chosen = sorted(repo.files, key=lambda f: -imp[f.path])[:max_files]
+    progress(f"{repo.name}: {len(repo.files)} files in {len(repo.modules)} modules; summarising {len(chosen)}"
+             + (f" most important (--max-files {max_files})" if len(chosen) < len(repo.files) else ""))
+    summarise_files(repo, model, chosen)
+    load_cached_summaries(repo, model)
+    guides = module_guides(repo, model)
+    entries, cmds = entry_points(repo), commands(repo)
+    progress("architecture overview…")
+    t1 = time.time()
+    ov = overview(repo, model, guides, entries, cmds)
+    progress(f"wrote the overview in {time.time() - t1:.0f} s")
+    os.makedirs(out, exist_ok=True)
+    link = lambda p, label=None: f"[`{label or p}`]({os.path.relpath(os.path.join(repo.root, p), out)})"  # noqa: E731
+    linked = lambda text: re.sub(r"`([\w./\-]+\.[A-Za-z0-9]{1,5})`", lambda m: link(m.group(1)) if m.group(1) in repo.by_path else m.group(0), text)  # noqa: E731
+    stamp = f"*Generated by codeguide with `{model}` on {time.strftime('%Y-%m-%d')} from {len(repo.files)} files. " \
+            "File paths and commands in lists are checked against the repository.*"
+    langs = Counter()
+    for f in repo.files:
+        langs[f.lang] += len(f.lines)
+    unverified = sorted(set(ov.get("_unverified", [])) | {u for g in guides.values() for u in g.get("_unverified", [])})
+
+    docs = {}
+    docs["README.md"] = "\n".join([
+        f"# {repo.name}: developer guide", "", f"> {ov.get('one_liner', '')}", "", ov.get("summary", ""), "",
+        "| Guide | What's in it |", "|---|---|",
+        "| [ARCHITECTURE.md](ARCHITECTURE.md) | the parts and how they connect, with a diagram; what happens at run time |",
+        "| [MODULES.md](MODULES.md) | one section per module: purpose, how it works, key files, dependencies |",
+        "| [ONBOARDING.md](ONBOARDING.md) | what to read first, how to run and test it, where things live |",
+        "| [FILES.md](FILES.md) | every file with a one-line description |", "",
+        "Ask questions about the code with `codeguide ask` / `codeguide chat` (answers cite file:line).", "", stamp])
+    docs["ARCHITECTURE.md"] = "\n".join(
+        [f"# Architecture of {repo.name}", "", linked(ov.get("summary", "")), "", "## Parts", ""] +
+        [f"### {p['title']}\n\n{linked(p['text'])}\n" for p in ov.get("parts", [])] +
+        ["## How the modules depend on each other", "", "Built from the actual imports (an arrow means *uses*; numbers count imports).", "",
+         "```mermaid", mermaid_modules(repo), "```", "", "## What happens at run time", ""] +
+        [f"{i}. {linked(s)}" for i, s in enumerate(ov.get("flow", []), 1)] +
+        ["", "## Entry points", ""] +
+        ([f"- {link(e['path'])}: {e['what']}" for e in ov.get("entry_points", [])] or
+         [f"- {link(e['path'])}: {e['why']}" for e in entries[:8]] or ["(none found)"]) +
+        ["", "## Size", "", "| Language | Lines |", "|---|---|"] + [f"| {l} | {n:,} |" for l, n in langs.most_common(10)] +
+        ["", stamp] + ([f"\n*Names the model used that were not found in the repository (check them): {', '.join(unverified)}*"] if unverified else []))
+    mod_md = [f"# Modules of {repo.name}", "", "| Module | Files | Purpose |", "|---|---|---|"]
+    mod_md += [f"| [{m}](#{slug(m)}) | {len(repo.modules[m])} | {g.get('purpose', '').replace('|', '/')} |" for m, g in guides.items()]
+    for m, g in guides.items():
+        fs = repo.modules[m]
+        mod_md += ["", f"## {m}", "", linked(g.get("purpose", "")), "", linked(g.get("how_it_works", "")), ""]
+        if g.get("start_here"):
+            mod_md.append(f"**Start with** {link(g['start_here'])}.\n")
+        if g.get("key_files"):
+            mod_md += ["**Key files**", ""] + [f"- {link(k['path'])}: {k['why']}" for k in g["key_files"]] + [""]
+        mod_md.append(f"**Uses:** {', '.join(f'[{u}](#{slug(u)})' for u in g['uses']) or 'no other module'} · "
+                      f"**Used by:** {', '.join(f'[{u}](#{slug(u)})' for u in g['used_by']) or 'no other module'}")
+        syms = [f"`{s[0]}`" for f in fs for s in f.symbols if s[1] in ("class", "type", "function") and f.lang in CODE][:24]
+        if syms:
+            mod_md += ["", "<details><summary>Definitions</summary>", "", ", ".join(syms), "", "</details>"]
+    docs["MODULES.md"] = "\n".join(mod_md + ["", stamp])
+    hot = git_activity(repo)
+    tests = sorted({repo.module_of[f.path] for f in repo.files if re.search(r"(^|/)(tests?|spec)/|test_|_test\.", f.path)})
+    configs = [f.path for f in repo.files if f.lang in ("TOML", "YAML", "INI", "JSON") and f.path.count("/") <= 1][:12]
+    docs["ONBOARDING.md"] = "\n".join(
+        [f"# Getting started with {repo.name}", "", "## Read these first, in this order", ""] +
+        [f"{i}. {link(r['path'])}: {r['why']}" for i, r in enumerate(ov.get("reading_order", []), 1)] +
+        ["", "## Run, test, build", ""] +
+        ([f"- `{c['command']}`: {c['what']}" for c in ov.get("commands", [])] or
+         [f"- `{c['command']}` (from {link(c['source'])})" for c in cmds[:10]] or ["No commands are documented in the repository."]) +
+        ["", "## Where things live", "", "| Module | Start with | Purpose |", "|---|---|---|"] +
+        [f"| {m} | {link(g['start_here']) if g.get('start_here') else ''} | {g.get('purpose', '').replace('|', '/')} |" for m, g in guides.items()] +
+        (["", "## Tests and configuration", ""] + ([f"- Tests live in: {', '.join(tests)}"] if tests else []) +
+         ([f"- Configuration: {', '.join(link(c) for c in configs)}"] if configs else []) if tests or configs else []) +
+        (["", "## Most changed files (last 6 months)", "", "Where the work happens, from `git log`:", ""] +
+         [f"- {link(p)}: {n} commits" for p, n in hot] if hot else []) + ["", stamp])
+    files_md = [f"# Files of {repo.name}", ""]
+    for m, fs in repo.modules.items():
+        files_md += [f"## {m}", "", "| File | Role | What it does |", "|---|---|---|"]
+        files_md += [f"| {link(f.path)} | {f.role or f.lang} | {(f.summary or '(not summarised)').replace('|', '/')} |" for f in fs]
+        files_md.append("")
+    docs["FILES.md"] = "\n".join(files_md + [stamp])
+    for name, text in docs.items():
+        with open(os.path.join(out, name), "w") as fh:
+            fh.write(text.rstrip() + "\n")
+    with open(os.path.join(out, "codeguide.json"), "w") as fh:
+        json.dump({"repo": repo.root, "model": model, "overview": ov, "modules": guides, "entry_points": entries,
+                   "commands": cmds, "files": [{"path": f.path, "lang": f.lang, "lines": len(f.lines), "role": f.role,
+                                                "summary": f.summary, "key_symbols": f.key_symbols} for f in repo.files]}, fh, indent=1)
+    return {"out": out, "seconds": round(time.time() - t0, 1), "files": list(docs), "unverified": unverified}
+
+
+def slug(s):
+    return re.sub(r"[^\w\- ]", "", s.lower()).replace(" ", "-")
+
+
+# ── questions ──────────────────────────────────────────────────────────────────
+STOP = set("a an the of to in on for and or is are was were be by with as at it this that from what which who how when "
+           "where why does do did can could should would will about into than then there their its if not no yes any all "
+           "each per def return self import from const let var function class new null none true false else elif".split())
+
+
+def stem(w):
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"  # copies → copy, retries → retry
+    for suf in ("ing", "ed", "es", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3 and not w.endswith("ss"):
+            return w[:-len(suf)]
+    return w
+
+
+TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+")
+PART_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+_TOKEN_WORDS = {}  # identifier → its search words: code repeats the same identifiers thousands of times
+
+
+def _token_words(tok):
+    parts = [p for p in PART_RE.findall(tok.replace("_", " ")) if p]
+    low, out = tok.lower(), []
+    if len(parts) > 1 and low not in STOP:
+        out.append(low)
+    out += [stem(p.lower()) for p in parts if p.lower() not in STOP and len(p) > 1]
+    return tuple(out)
+
+
+def code_words(text):
+    """Words for search: identifiers split at camelCase and snake_case, lower-cased and stemmed (and kept whole)."""
+    out, cache = [], _TOKEN_WORDS
+    for tok in TOKEN_RE.findall(text):
+        w = cache.get(tok)
+        if w is None:
+            if len(cache) > 400_000:
+                cache.clear()
+            w = cache[tok] = _token_words(tok)
+        out.extend(w)
+    return out
+
+
+class Index:
+    """BM25 over code chunks (one per function / class, or 60-line windows). Each chunk also carries its file's
+    path words and its file's summary, so "where is login handled?" finds `auth/session.py` even when the code
+    says `authenticate_user`."""
+
+    def __init__(self, repo):
+        self.repo, self.chunks = repo, []
+        self.postings = defaultdict(list)  # word → [(chunk number, count)]: a query only scores chunks that contain it
+        lens = []
+        for f in repo.files:
+            for start, end, label in chunks_of(f):
+                text = "\n".join(f.lines[start - 1:end])
+                counts = Counter(code_words(f"{f.path} {label} {label} {f.summary} {' '.join(f.key_symbols)} {text}"))
+                i = len(self.chunks)
+                for w, n in counts.items():
+                    self.postings[w].append((i, n))
+                lens.append(sum(counts.values()))
+                self.chunks.append({"file": f.path, "start": start, "end": end, "label": label, "len": len(text)})
+        self.lens = lens
+        self.avg = sum(lens) / max(len(lens), 1)
+
+    def rank(self, query, k1=1.4, b=0.7):
+        n, avg, lens = len(self.chunks), self.avg or 1, self.lens
+        scores = defaultdict(float)
+        for w in code_words(query):  # repeated query words count again, as they always did
+            post = self.postings.get(w)
+            if not post:
+                continue
+            df = len(post)
+            idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+            for i, cnt in post:
+                scores[i] += idf * cnt * (k1 + 1) / (cnt + k1 * (1 - b + b * lens[i] / avg))
+        return [i for s, i in sorted(((s, i) for i, s in scores.items()), reverse=True) if s > 0]
+
+    def select(self, query, budget=ASK_BUDGET, exclude=(), extra=""):
+        """Best chunks up to the budget, merged per file and shown in file order. With `extra` (search words),
+        two rankings are interleaved, one for the question and one for the words, so the suggested words can add
+        code but never push out what matches the question itself."""
+        order = self.rank(query)
+        if extra:
+            merged, seen = [], set()
+            for pair in zip(order + [None] * len(order), self.rank(extra) + [None] * len(order)):
+                for i in pair:
+                    if i is not None and i not in seen:
+                        seen.add(i)
+                        merged.append(i)
+            order = merged
+        picked, used = [], 0
+        for i in order:
+            c = self.chunks[i]
+            key = (c["file"], c["start"])
+            if key in exclude:
+                continue
+            if used + c["len"] > budget:
+                if c["len"] > budget * 0.6 and used < budget * 0.6:  # one huge function: show its start, not nothing
+                    lines, end, size = self.repo.by_path[c["file"]].lines, c["start"], 0
+                    while end < c["end"] and size < budget * 0.3:
+                        size += min(len(lines[end - 1]), SHOW_LINE) + 8
+                        end += 1
+                    picked.append(dict(c, end=end))
+                    used += size
+                continue
+            picked.append(c)
+            used += c["len"]
+            if used > budget * 0.95:
+                break
+        return picked
+
+
+def chunks_of(f):
+    """(start, end, label) ranges: the file header, each top-level definition (big classes by method), else windows."""
+    syms = [s for s in f.symbols if s[1] != "method"]
+    out, n = [], len(f.lines)
+    if syms and f.lang in CODE:
+        first = min(s[2] for s in syms)
+        if first > 3:
+            out.append((1, first - 1, f"{os.path.basename(f.path)} header"))
+        for name, kind, start, end in syms:
+            if kind == "class" and end - start > 150:
+                methods = [s for s in f.symbols if s[1] == "method" and s[0].startswith(name + ".")]
+                out.append((start, min(end, start + 30), name))
+                out += [(s[2], s[3], s[0]) for s in methods]
+            elif end - start > 200:
+                out += [(a, min(a + 119, end), f"{name} (part)") for a in range(start, end + 1, 100)]
+            else:
+                out.append((start, end, name))
+    else:
+        for a in range(1, n + 1, 50):
+            out.append((a, min(n, a + 59), os.path.basename(f.path)))
+    return [(a, b, l) for a, b, l in out if b >= a]
+
+
+ASK_SYSTEM = """You answer questions about a code repository, using ONLY the repository map and the code shown.
+Rules:
+1. Every statement must come from the code shown. Do not use outside knowledge about how such projects usually work.
+2. If the code shown does not answer the question, set "found" to false and say briefly what you did find nearby.
+   Never guess.
+3. Cite 1-4 places that support the answer: the file, the line numbers (as shown on the left of the code), and a
+   quote: ONE line of code copied exactly (without the line number), the line that best shows the point.
+4. Answer concisely for a developer. Mention places like `path/file.py:42` and name functions in `backticks`."""
+
+
+def repo_map(repo, budget=MAP_BUDGET):
+    imp = repo.importance()
+    lines, used = [], 0
+    for f in sorted(repo.files, key=lambda f: (-imp[f.path], f.path)):
+        desc = f.summary or (", ".join(s[0] for s in f.symbols if s[1] != "method")[:120] or f.lang)
+        line = f"- {f.path}: {desc}"
+        if used + len(line) > budget:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    rest = len(repo.files) - len(lines)
+    return "\n".join(lines) + (f"\n… and {rest} more files" if rest > 0 else "")
+
+
+SHOW_LINE = 300  # longer lines (embedded data, generated tables) are cut when shown; quotes are checked in full
+
+
+def clip(line):
+    return line if len(line) <= SHOW_LINE else line[:SHOW_LINE] + " …"
+
+
+def show_chunks(repo, picked):
+    by_file = defaultdict(list)
+    for c in picked:
+        by_file[c["file"]].append((c["start"], c["end"]))
+    out = []
+    for path in sorted(by_file):
+        f = repo.by_path[path]
+        ranges = sorted(by_file[path])
+        merged = []
+        for a, b in ranges:
+            if merged and a <= merged[-1][1] + 3:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        for a, b in merged:
+            body = "\n".join(f"{i:>5}│ {clip(f.lines[i - 1])}" for i in range(a, min(b, len(f.lines)) + 1))
+            out.append(f"[{path} lines {a}-{min(b, len(f.lines))}]\n{body}")
+    return "\n\n".join(out), sorted(by_file)
+
+
+def search_words(model, question, context=""):
+    schema = {"type": "object", "required": ["words"], "properties": {"words": {"type": "array", "maxItems": 12,
+              "items": {"type": "string", "maxLength": 40}}}}
+    got, _ = ask_json(model, [{"role": "user", "content":
+        "A code repository will be searched by keyword for the code that answers this question. List up to 12 words likely "
+        "to appear in that code: identifiers (function, class, variable names in snake_case or camelCase), file names, "
+        "technical terms and synonyms." + (f"\nEarlier questions: {context}" if context else "") + f"\nQuestion: {question}"}],
+        schema, max_tokens=200)
+    return " ".join((got or {}).get("words", []))
+
+
+class Session:
+    def __init__(self, repo, model):
+        self.repo, self.model = repo, model
+        self.cached = load_cached_summaries(repo, model)
+        self.index = Index(repo)
+        self.map = repo_map(repo)
+        self.history = []
+
+    def ask(self, question):
+        context = " ".join(q for q, _ in self.history[-2:])
+        words = search_words(self.model, question, context)
+        query, extra = f"{question} {context}", f"{words} {question}" if words else ""
+        res = self._answer(question, self.index.select(query, extra=extra))
+        if not res["found"]:  # look further before giving up
+            seen = {(c["file"], c["start"]) for c in res["_picked"]}
+            more = self.index.select(query, exclude=seen, extra=extra)
+            if more:
+                progress("not in that code; searching further…")
+                self.history.pop()
+                res2 = self._answer(question, more)
+                if res2["found"]:
+                    res = res2
+                else:
+                    self.history[-1] = (question, res["answer"])
+                res["searches"] = 2
+        res["search_words"] = words
+        res.pop("_picked", None)
+        return res
+
+    def _answer(self, question, picked):
+        for _ in range(3):  # if the server says it doesn't fit, show half as much code
+            try:
+                return self._answer_once(question, picked)
+            except ContextTooBig:
+                progress("too much code for the context; reading less…")
+                picked = picked[:max(1, len(picked) // 2)]
+        sys.exit("codeguide: the question doesn't fit the model's context even with little code")
+
+    def _answer_once(self, question, picked):
+        code, shown = show_chunks(self.repo, picked)
+        # the repository map comes first and never changes, so llama-server keeps it cached between questions
+        messages = [{"role": "system", "content": ASK_SYSTEM},
+                    {"role": "user", "content": f"REPOSITORY MAP of {self.repo.name} (file: what it does)\n{self.map}"},
+                    {"role": "assistant", "content": "I have the map. Show me the code."},
+                    {"role": "user", "content": f"CODE (line numbers on the left)\n\n{code}"},
+                    {"role": "assistant", "content": "I have read the code. Ask your question."}]
+        for q, a in self.history[-6:]:
+            messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a[:800]}]
+        messages.append({"role": "user", "content": question})
+        schema = {"type": "object", "required": ["found", "answer", "citations"], "properties": {
+            "found": {"type": "boolean"}, "answer": {"type": "string", "maxLength": 3000},
+            "citations": {"type": "array", "maxItems": 6, "items": {"type": "object",
+                          "required": ["file", "start_line", "end_line", "quote"], "properties": {
+                              "file": path_field(shown) if shown else {"type": "string"}, "start_line": {"type": "integer"},
+                              "end_line": {"type": "integer"}, "quote": {"type": "string", "maxLength": 400}}}}}}
+        answer, report = None, None
+        for attempt in range(1, ATTEMPTS + 1):
+            progress(f"reading {len(picked)} code sections from {len(shown)} files with {self.model}"
+                     f"{f' (retry {attempt - 1})' if attempt > 1 else ''}…")
+            got, raw = ask_json(self.model, messages, schema)
+            if got is None:
+                messages = messages + [{"role": "assistant", "content": raw[:1500]},
+                                       {"role": "user", "content": "That was cut off or not valid JSON. Answer again, more briefly."}]
+                continue
+            answer, report = got, check_citations(self.repo, got, shown)
+            unknown = unknown_mentions(self.repo, got.get("answer", ""))
+            if unknown:  # a file or function that exists nowhere in the repository
+                report = {**report, "ok": False, "feedback": (report["feedback"] + "\n" if report["feedback"] else "") +
+                          f"- These names do not exist anywhere in the repository: {', '.join(unknown)}. Do not mention them; "
+                          "if the code shown does not answer the question, set found to false."}
+            if report["ok"]:
+                break
+            messages = messages + [{"role": "assistant", "content": raw},
+                                   {"role": "user", "content": f"Your answer failed the check:\n{report['feedback']}\n"
+                                                               "Answer again in the same JSON format."}]
+        if answer is None:
+            sys.exit("codeguide: the model did not return a valid answer; try again")
+        self.history.append((question, answer.get("answer", "")))
+        return {**answer, "verified": report["ok"], "checks": report["results"], "attempts": attempt,
+                "unverified_names": unknown_mentions(self.repo, answer.get("answer", "")),
+                "files_read": shown, "searches": 1, "_picked": picked}
+
+
+# ── explain one file / symbol ──────────────────────────────────────────────────
+def explain(repo, model, path, symbol=None):
+    f = repo.by_path.get(path)
+    if not f:
+        sys.exit(f"codeguide: {path} is not a source file of {repo.root}")
+    load_cached_summaries(repo, model)
+    if symbol:
+        hit = next((s for s in f.symbols if s[0] == symbol or s[0].split(".")[-1] == symbol), None)
+        if not hit:
+            names = ", ".join(s[0] for s in f.symbols[:30])
+            sys.exit(f"codeguide: no definition named {symbol!r} in {path}" + (f" (found: {names})" if names else ""))
+        a, b = hit[2], min(hit[3], hit[2] + 400)
+    else:
+        a, b = 1, len(f.lines) if len(f.text) <= 60_000 else 1
+    body = "\n".join(f"{i:>5}│ {clip(f.lines[i - 1])}" for i in range(a, b + 1)) if b >= a else skeleton(f, 40_000)
+    users = sorted(g.path for g in repo.files if f.path in g.deps)
+    deps = sorted(f.deps)
+    ctx = "\n".join(["USES:"] + [describe_file(repo.by_path[d]) for d in deps[:15]] + ["USED BY:"] +
+                    [describe_file(repo.by_path[u]) for u in users[:15]])
+    schema = {"type": "object", "required": ["summary", "steps", "watch_out"], "properties": {
+        "summary": {"type": "string", "maxLength": 800},
+        "steps": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "object",
+                  "required": ["start_line", "end_line", "quote", "text"], "properties": {
+                      "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+                      "quote": {"type": "string", "maxLength": 300}, "text": {"type": "string", "maxLength": 500}}}},
+        "watch_out": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 300}}}}
+    what = f"`{symbol}` in {path}" if symbol else path
+    messages = [{"role": "system", "content": "You explain code to a developer who is new to it. Use only the code and context "
+                 "given. Walk through it in order; for each step give the line range, one line of code copied exactly as "
+                 "the quote (without the line number), and what happens there and why. Name real functions in `backticks`."},
+                {"role": "user", "content": f"{ctx}\n\nCODE of {what} (line numbers on the left)\n{body}\n\nExplain {what}: "
+                 "summary (what it is for and how it fits in), steps (3-8, in order), watch_out (non-obvious things: edge cases, "
+                 "side effects, assumptions; [] if none)."}]
+    got, steps = None, []
+    for attempt in range(ATTEMPTS):
+        got, raw = ask_json(model, messages, schema, 2500)
+        if got is None:
+            continue
+        steps, bad = [], []
+        for s in got["steps"]:
+            at = find_quote(f.lines, s["quote"], s["start_line"] - 3, s["end_line"] + 3) or find_quote(f.lines, s["quote"])
+            span = max(0, s["end_line"] - s["start_line"])
+            steps.append({**s, "status": "ok" if at else "missing", "start_line": at or s["start_line"],
+                          "end_line": (at + span) if at else s["end_line"]})
+            if not at:
+                bad.append(s["quote"])
+        if not bad:
+            break
+        messages = messages + [{"role": "assistant", "content": raw},
+                               {"role": "user", "content": "These quotes are not in the code: " + "; ".join(map(repr, bad)) +
+                                ". Copy one line of code exactly for each step. Answer again in the same JSON format."}]
+    if got is None:
+        sys.exit("codeguide: the model did not return a valid explanation; try again")
+    return {"file": path, "symbol": symbol, "lines": [a, b], "summary": got["summary"], "steps": steps,
+            "watch_out": got["watch_out"], "used_by": users, "uses": deps,
+            "unverified": unknown_mentions(repo, got["summary"] + " ".join(s["text"] for s in steps))}
+
+
+# ── explain changes: a branch, a commit range, or uncommitted work ─────────────
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's id of the empty tree: "before the first commit"
+DIFF_BUDGET = 30_000      # characters of diff shown to the model
+DIFF_FILE_MIN = 2_500     # …of which every file gets at least this much (a huge file can't crowd out the others)
+GIT_SAFE = ["-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+            "-c", "color.ui=false", "-c", "diff.external=", "-c", "core.pager=cat"]
+
+
+class GitError(Exception):
+    pass
+
+
+def git_run(root, *args, binary=False):
+    r = subprocess.run(["git", "-C", root, *GIT_SAFE, *args], capture_output=True, timeout=120)
+    if r.returncode != 0:
+        raise GitError(r.stderr.decode(errors="replace").strip().splitlines()[-1] if r.stderr.strip() else f"git {args[0]} failed")
+    return r.stdout if binary else r.stdout.decode("utf-8", errors="replace")
+
+
+def check_ref(root, ref, what):
+    """A commit id for a ref the user gave. Refs can't start with '-' (they would be read as git options)."""
+    if not isinstance(ref, str) or not ref.strip() or ref.startswith("-") or any(c in ref for c in "\0\n\r \t"):
+        raise GitError(f"{what}: {ref!r} is not a valid git ref")
+    try:
+        return git_run(root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}").strip()
+    except GitError:
+        raise GitError(f"{what}: no commit named {ref!r} in this repository")
+
+
+def default_base(root, head_sha):
+    """Where the branch left the main line (merge-base with main / master / origin's HEAD); else the parent commit;
+    else (the first commit) the empty tree."""
+    for cand in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
+        try:
+            other = check_ref(root, cand, "base")
+        except GitError:
+            continue
+        if other == head_sha:
+            continue  # we're ON the main line: compare with the parent instead
+        try:
+            mb = git_run(root, "merge-base", head_sha, other).strip()
+        except GitError:
+            continue
+        if mb and mb != head_sha:
+            return mb, f"merge-base with {cand}"
+    try:
+        return check_ref(root, head_sha + "~1", "base"), "the parent commit"
+    except GitError:
+        pass
+    if git_run(root, "rev-parse", "--is-shallow-repository").strip() == "true":  # the parent exists, it just wasn't fetched
+        raise GitError("this is a shallow clone: the parent commit isn't available. Fetch more history "
+                       "(git fetch --deepen=10) or give a base that exists")
+    return EMPTY_TREE, "the empty tree (first commit)"
+
+
+def _unquote_path(p):
+    p = p.strip()
+    if p.startswith('"') and p.endswith('"'):  # git's C-style quoting (tabs, newlines, quotes in names)
+        p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+    return p
+
+
+def parse_diff(text):
+    """A unified diff → files: path, old_path, status (added / deleted / modified / renamed), binary, hunks with
+    numbered lines. Every changed and context line is kept with its line number on its side."""
+    files, cur, hunk = [], None, None
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            cur = {"path": None, "old_path": None, "status": "modified", "binary": False, "hunks": [], "added": 0, "deleted": 0}
+            files.append(cur)
+            hunk = None
+            m = re.match(r'diff --git (?:"?a/(.*?)"?) (?:"?b/(.*?)"?)$', line)
+            if m:
+                cur["old_path"], cur["path"] = _unquote_path(m.group(1)), _unquote_path(m.group(2))
+            continue
+        if cur is None:
+            continue
+        if hunk is None or not line[:1] in (" ", "+", "-", "\\"):
+            if line.startswith("new file mode"):
+                cur["status"] = "added"
+            elif line.startswith("deleted file mode"):
+                cur["status"] = "deleted"
+            elif line.startswith("rename from "):
+                cur["status"], cur["old_path"] = "renamed", _unquote_path(line[12:])
+            elif line.startswith("rename to "):
+                cur["path"] = _unquote_path(line[10:])
+            elif line.startswith("Binary files ") or line.startswith("GIT binary patch"):
+                cur["binary"] = True
+            elif line.startswith("+++ ") and line[4:] != "/dev/null":
+                cur["path"] = _unquote_path(line[4:])[2:] if _unquote_path(line[4:]).startswith("b/") else cur["path"]
+            elif line.startswith("--- ") and line[4:] != "/dev/null":
+                cur["old_path"] = _unquote_path(line[4:])[2:] if _unquote_path(line[4:]).startswith("a/") else cur["old_path"]
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+            if m:
+                hunk = {"old": int(m.group(1)), "new": int(m.group(2)), "lines": []}
+                cur["hunks"].append(hunk)
+                o, n = hunk["old"], hunk["new"]
+            continue
+        kind = line[:1]
+        if kind == "\\":  # "\ No newline at end of file"
+            continue
+        if kind == " ":
+            hunk["lines"].append((" ", o, n, line[1:]))
+            o += 1
+            n += 1
+        elif kind == "-":
+            hunk["lines"].append(("-", o, None, line[1:]))
+            o += 1
+            cur["deleted"] += 1
+        elif kind == "+":
+            hunk["lines"].append(("+", None, n, line[1:]))
+            n += 1
+            cur["added"] += 1
+    for f in files:
+        if f["status"] == "deleted":
+            f["path"] = f["old_path"]
+        f["old_path"] = f["old_path"] if f["status"] == "renamed" else None  # only a rename has a second name
+    return [f for f in files if f["path"]]
+
+
+def side_lines(f, side):
+    """{line number: text} of one side ('new' or 'old') of a file's hunks."""
+    out = {}
+    for h in f["hunks"]:
+        for kind, o, n, text in h["lines"]:
+            if side == "new" and n is not None:
+                out[n] = text
+            if side == "old" and o is not None:
+                out[o] = text
+    return out
+
+
+def file_text_at(root, rev, path, worktree=False):
+    try:
+        if worktree:
+            with open(os.path.join(root, path), "rb") as fh:
+                data = fh.read(MAX_FILE_BYTES + 1)
+        elif rev == EMPTY_TREE:
+            return None
+        else:
+            data = git_run(root, "show", f"{rev}:{path}", binary=True)
+    except (GitError, OSError):
+        return None
+    if len(data) > MAX_FILE_BYTES or b"\0" in data[:8192]:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def symbol_changes(root, f, base, head, worktree):
+    """Functions / classes added, removed and changed (their lines touched by the diff), from both versions."""
+    def syms(path, rev, wt):
+        text = file_text_at(root, rev, path, wt) if path else None
+        if text is None:
+            return {}
+        g = File(path, lang_of(path, text[:200]) or "Text", text)
+        extract(g)
+        return {s[0]: (s[2], s[3]) for s in g.symbols if s[1] != "constant"}
+    old = syms(f["old_path"] or (f["path"] if f["status"] != "added" else None), base, False) if f["status"] != "added" else {}
+    new = syms(f["path"], head, worktree) if f["status"] != "deleted" else {}
+    new_changed = {n for kind, o, n, _ in (l for h in f["hunks"] for l in h["lines"]) if kind == "+"}
+    old_changed = {o for kind, o, n, _ in (l for h in f["hunks"] for l in h["lines"]) if kind == "-"}
+    changed = sorted(s for s in new if s in old and (any(new[s][0] <= n <= new[s][1] for n in new_changed) or
+                                                     any(old[s][0] <= o <= old[s][1] for o in old_changed)))
+    return {"symbols_added": sorted(set(new) - set(old)), "symbols_removed": sorted(set(old) - set(new)),
+            "symbols_changed": changed}
+
+
+def collect_changes(root, base=None, head=None, uncommitted=False):
+    """The diff to explain, parsed, plus facts computed without a model."""
+    if subprocess.run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True).stdout.strip() != "true":
+        raise GitError(f"not a git repository: {root}")
+    root = git_run(root, "rev-parse", "--show-toplevel").strip()
+    has_head = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], capture_output=True).returncode == 0
+    if uncommitted:
+        if head:
+            raise GitError("give either `head` or `uncommitted`, not both")
+        head_sha, head_label = None, "the working tree (staged + unstaged + untracked)"
+        base_sha = check_ref(root, base, "base") if base else (git_run(root, "rev-parse", "HEAD").strip() if has_head else EMPTY_TREE)
+        base_how = base or ("HEAD" if has_head else "the empty tree (no commits yet)")
+        diff = git_run(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--src-prefix=a/",
+                       "--dst-prefix=b/", base_sha, "--")
+        untracked = [p for p in git_run(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if p]
+    else:
+        if not has_head:
+            raise GitError("this repository has no commits yet: use uncommitted to explain the work in progress")
+        head_sha = check_ref(root, head or "HEAD", "head")
+        head_label = head or "HEAD"
+        if base:
+            base_sha, base_how = check_ref(root, base, "base"), base
+        else:
+            base_sha, base_how = default_base(root, head_sha)
+        diff = git_run(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--src-prefix=a/",
+                       "--dst-prefix=b/", base_sha, head_sha, "--")
+        untracked = []
+    files = parse_diff(diff)
+    for p in untracked[:200]:  # new files not yet added: shown as added
+        text = file_text_at(root, None, p, worktree=True)
+        lines = (text or "").split("\n")
+        if text and text.endswith("\n"):
+            lines = lines[:-1]
+        files.append({"path": p, "old_path": None, "status": "added", "binary": text is None, "untracked": True,
+                      "added": len(lines) if text is not None else 0, "deleted": 0,
+                      "hunks": [{"old": 0, "new": 1, "lines": [("+", None, i, l) for i, l in enumerate(lines, 1)]}] if text else []})
+    for f in files:
+        f.update(symbol_changes(root, f, base_sha, head_sha, worktree=uncommitted) if not f["binary"] else
+                 {"symbols_added": [], "symbols_removed": [], "symbols_changed": []})
+    commits = []
+    if not uncommitted and base_sha != EMPTY_TREE:
+        log = git_run(root, "log", "--no-color", "--format=%h%x09%s", "--max-count=50", f"{base_sha}..{head_sha}")
+        commits = [dict(zip(("sha", "subject"), l.split("\t", 1))) for l in log.splitlines() if "\t" in l]
+    elif not uncommitted:
+        commits = [dict(zip(("sha", "subject"), l.split("\t", 1))) for l in
+                   git_run(root, "log", "--no-color", "--format=%h%x09%s", "--max-count=50", head_sha).splitlines() if "\t" in l]
+    return {"root": root, "base": base_how, "base_sha": base_sha, "head": head_label, "head_sha": head_sha,
+            "files": files, "commits": commits, "diff_chars": len(diff)}
+
+
+def diff_for_model(files, budget=DIFF_BUDGET):
+    """The diff as the model sees it: each file's hunks with NEW/OLD line numbers, every file at least
+    DIFF_FILE_MIN characters, lockfiles and binaries only named. Returns (text, truncated?)."""
+    shown = [f for f in files if not f["binary"] and not re.search(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|"
+             r"poetry\.lock|Cargo\.lock|uv\.lock|go\.sum|composer\.lock)$|\.(min\.js|min\.css|map)$", f["path"])]
+    per_file = max(DIFF_FILE_MIN, budget // max(1, len(shown)))
+    out, truncated = [], False
+    for f in files:
+        head = f"=== {f['status'].upper()} {f['path']}" + (f" (from {f['old_path']})" if f.get("old_path") else "") + \
+               f"  +{f['added']} -{f['deleted']}" + (" (binary)" if f["binary"] else "") + " ==="
+        if f not in shown:
+            out.append(head + ("\n(not shown: binary)" if f["binary"] else "\n(not shown: lockfile / generated)"))
+            continue
+        body, size = [], 0
+        for h in f["hunks"]:
+            body.append(f"@@ old line {h['old']}, new line {h['new']} @@")
+            for kind, o, n, text in h["lines"]:
+                num = f"new {n}" if kind == "+" else f"old {o}" if kind == "-" else f"new {n}"
+                row = f"{kind} {num:>9} │ {clip(text)}"
+                if size + len(row) > per_file:
+                    body.append(f"… (rest of this file's diff not shown: +{f['added']} -{f['deleted']} in total)")
+                    truncated = True
+                    break
+                body.append(row)
+                size += len(row) + 1
+            else:
+                continue
+            break
+        out.append(head + "\n" + "\n".join(body))
+    return "\n\n".join(out), truncated
+
+
+DIFF_SYSTEM = """You explain code changes to a reviewer who hasn't seen them. Use ONLY the diff shown and the facts
+given. Lines starting with + were added (numbered by their NEW line), - were removed (numbered by their OLD line),
+and lines with a space are unchanged context.
+- summary: 2-4 sentences: what the change does as a whole, and why if the commits or the code say so.
+- changes: per changed file that matters, what changed in it and its effect. Cite 1-3 lines of the diff that show it:
+  the file, the side ("new" for + and context lines, "old" for - lines), the line number shown, and ONE line copied
+  exactly as the quote (without the +/- sign or the number).
+- risks: what a reviewer should check: behaviour changes, edge cases, removed checks, missing tests, compatibility.
+  Only risks the diff shows; [] if none. Each with one cited line.
+Describe only what the diff shows; don't guess about code that isn't shown. Give a reason ("why") only if the commit
+messages or the code state it: no "likely", "probably" or "presumably" about intent. Name real functions in `backticks`."""
+
+
+def explain_changes(root, model, base=None, head=None, uncommitted=False, repo=None):
+    info = collect_changes(root, base, head, uncommitted)
+    files = info["files"]
+    facts = {"files_changed": len(files), "added": sum(f["added"] for f in files), "deleted": sum(f["deleted"] for f in files)}
+    result = {k: info[k] for k in ("root", "base", "base_sha", "head", "head_sha", "commits")}
+    result.update(facts, files=[{k: f.get(k) for k in ("path", "old_path", "status", "binary", "added", "deleted",
+                                                        "symbols_added", "symbols_removed", "symbols_changed")} | {"untracked": f.get("untracked", False)}
+                                for f in files])
+    if not files:
+        return {**result, "summary": "No changes between these versions.", "changes": [], "risks": [], "verified": True,
+                "unverified_names": [], "truncated": False, "attempts": 0}
+    if callable(model):  # chosen only now: an empty diff needs no model (and no running LLM server)
+        model = model()
+    shown, truncated = diff_for_model(files)
+    paths = [f["path"] for f in files]
+    fact_lines = [f"- {f['path']}: {f['status']}" + (f" from {f['old_path']}" if f.get("old_path") else "") +
+                  f", +{f['added']} -{f['deleted']}" +
+                  "".join(f"; {k.split('_')[1]}: {', '.join(f[k][:8])}" for k in ("symbols_added", "symbols_removed", "symbols_changed") if f[k])
+                  for f in files]
+    commits = "\n".join(f"- {c['sha']} {c['subject']}" for c in info["commits"][:30]) or "(uncommitted work)"
+    cite = {"type": "object", "required": ["file", "side", "line", "quote"], "properties": {
+        "file": path_field(paths), "side": {"type": "string", "enum": ["new", "old"]}, "line": {"type": "integer"},
+        "quote": {"type": "string", "maxLength": 300}}}
+    schema = {"type": "object", "required": ["summary", "changes", "risks"], "properties": {
+        "summary": {"type": "string", "maxLength": 1200},
+        "changes": {"type": "array", "maxItems": 12, "items": {"type": "object", "required": ["file", "what", "citations"], "properties": {
+            "file": path_field(paths), "what": {"type": "string", "maxLength": 600},
+            "citations": {"type": "array", "minItems": 1, "maxItems": 3, "items": cite}}}},
+        "risks": {"type": "array", "maxItems": 6, "items": {"type": "object", "required": ["text", "citation"], "properties": {
+            "text": {"type": "string", "maxLength": 400}, "citation": cite}}}}}
+    messages = [{"role": "system", "content": DIFF_SYSTEM},
+                {"role": "user", "content": f"Comparing {info['base']} → {info['head']}.\nCOMMITS\n{commits}\n\nFACTS (computed from "
+                 f"the code, reliable)\n" + "\n".join(fact_lines) + f"\n\nDIFF\n{shown}\n\nExplain these changes."}]
+    by_path = {f["path"]: f for f in files}
+    diff_text = "\n".join([t for f in files for h in f["hunks"] for _, _, _, t in h["lines"]] +
+                          [p for f in files for p in (f["path"], f.get("old_path")) if p])  # deleted / renamed files too
+
+    def unknown_in(got):
+        """Names in the explanation that exist neither in the repository nor in the diff. The parts are joined with
+        newlines, so a stray backtick in one can't pair with one in the next."""
+        text = "\n".join([got["summary"]] + [ch["what"] for ch in got["changes"]] + [r["text"] for r in got["risks"]])
+        return [u for u in (unknown_mentions(repo, text) if repo else []) if u.strip("`") not in diff_text]
+
+    def check(c):
+        f = by_path.get(c.get("file"))
+        res = {**c, "status": "missing", "moved_from": None}
+        if not f:
+            return res
+        for side in (c.get("side"), "old" if c.get("side") == "new" else "new"):
+            lines = side_lines(f, side)
+            if not lines:
+                continue
+            nums = sorted(lines)
+            seq = [lines[n] for n in nums]
+            near = [i for i, n in enumerate(nums) if abs(n - (c.get("line") or 0)) <= 3]
+            at = None
+            if near:
+                k = find_quote(seq, c.get("quote", ""), near[0] + 1, near[-1] + 1)
+                at = nums[k - 1] if k else None
+            if at is None:
+                k = find_quote(seq, c.get("quote", ""))
+                if k:
+                    at = nums[k - 1]
+                    res["moved_from"] = f"{c.get('side')} {c.get('line')}"
+            if at is not None:
+                res.update(status="ok", side=side, line=at)
+                if side != c.get("side"):
+                    res["moved_from"] = f"{c.get('side')} {c.get('line')}"
+                return res
+        return res
+    got, attempt = None, 0
+    for attempt in range(1, ATTEMPTS + 1):
+        progress(f"explaining {facts['files_changed']} changed files with {model}{f' (retry {attempt - 1})' if attempt > 1 else ''}…")
+        got, raw = ask_json(model, messages, schema, max_tokens=2500)
+        if got is None:
+            messages = messages + [{"role": "assistant", "content": raw[:1500]},
+                                   {"role": "user", "content": "That was cut off or not valid JSON. Answer again, more briefly."}]
+            continue
+        for ch in got["changes"]:
+            ch["checks"] = [check(c) for c in ch["citations"]]
+        for r in got["risks"]:
+            r["check"] = check(r["citation"])
+        bad = [c for ch in got["changes"] for c in ch["checks"] if c["status"] != "ok"] + \
+              [r["check"] for r in got["risks"] if r["check"]["status"] != "ok"]
+        unknown = unknown_in(got)
+        if not bad and not unknown:
+            break
+        feedback = "\n".join(f"- The quote {c.get('quote')!r} is not in the diff of {c.get('file')}. Copy one line of the diff "
+                             "exactly (without +/- and the number), with its side and line number." for c in bad)
+        if unknown:
+            feedback += f"\n- These names appear nowhere in the repository or the diff: {', '.join(unknown)}. Don't mention them."
+        messages = messages + [{"role": "assistant", "content": raw},
+                               {"role": "user", "content": f"Your answer failed the check:\n{feedback}\nAnswer again in the same JSON format."}]
+    if got is None:
+        raise GitError("the model did not return a valid explanation; try again")
+    checks = [c for ch in got["changes"] for c in ch["checks"]] + [r["check"] for r in got["risks"]]
+    return {**result, "summary": got["summary"],
+            "changes": [{"file": ch["file"], "what": ch["what"], "citations": ch["checks"]} for ch in got["changes"]],
+            "risks": [{"text": r["text"], "citation": r["check"]} for r in got["risks"]],
+            "verified": all(c["status"] == "ok" for c in checks),
+            "unverified_names": unknown_in(got),
+            "truncated": truncated, "attempts": attempt, "model": model}
+
+
+def show_changes(res):
+    print(f"\n{B}{res['base']} → {res['head']}{N}  {D}{res['files_changed']} files, +{res['added']} -{res['deleted']}{N}")
+    for c in res["commits"][:10]:
+        print(f"  {D}{c['sha']} {c['subject']}{N}")
+    print(f"\n{res['summary']}\n")
+    for f in res["files"]:
+        syms = "; ".join(f"{k.split('_')[1]}: {', '.join(f[k][:6])}" for k in ("symbols_added", "symbols_removed", "symbols_changed") if f[k])
+        print(f"  {f['status']:<9} {f['path']}  {D}+{f['added']} -{f['deleted']}{'  ' + syms if syms else ''}{N}")
+    for ch in res["changes"]:
+        print(f"\n{B}{ch['file']}{N}  {ch['what']}")
+        for c in ch["citations"]:
+            mark = f"{G}✓{N}" if c["status"] == "ok" else f"{R}✗{N}"
+            print(f"  {mark} {c['side']} {c['line']}  {D}{' '.join(c['quote'].split())[:100]}{N}")
+    if res["risks"]:
+        print(f"\n{B}For the reviewer{N}")
+        for r in res["risks"]:
+            c = r["citation"]
+            mark = f"{G}✓{N}" if c["status"] == "ok" else f"{R}✗{N}"
+            print(f"  • {r['text']}\n    {mark} {c.get('file')} {c['side']} {c['line']}  {D}{' '.join(c['quote'].split())[:90]}{N}")
+    if res["unverified_names"]:
+        print(f"{Y}names not found in the repository or the diff: {', '.join(res['unverified_names'])}{N}")
+    if res["truncated"]:
+        print(f"{D}(the diff was too long to show the model in full; every file's start was shown){N}")
+    print("\n  " + (f"{G}every cited line is in the diff{N}" if res["verified"] else f"{R}some cited lines are NOT in the diff{N}") + "\n")
+
+# ── output ─────────────────────────────────────────────────────────────────────
+def print_map(repo):
+    langs, lines_total = Counter(), 0
+    for f in repo.files:
+        langs[f.lang] += len(f.lines)
+        lines_total += len(f.lines)
+    print(f"{B}{repo.name}{N}  {D}{repo.root}{N}")
+    print(f"{len(repo.files):,} files · {lines_total:,} lines · {sum(len(f.symbols) for f in repo.files):,} definitions"
+          + (" · git" if repo.is_git else "") + (f"  {D}(skipped: {', '.join(f'{n} {k}' for k, n in repo.skipped.items())}){N}" if repo.skipped else ""))
+    print("\n" + B + "Languages" + N)
+    for l, n in langs.most_common(8):
+        print(f"  {l:<16} {n:>9,} lines  {D}{'█' * max(1, round(24 * n / lines_total))}{N}")
+    edges = repo.module_edges()
+    print("\n" + B + "Modules" + N + f"  {D}(uses → …){N}")
+    for m, fs in repo.modules.items():
+        uses = sorted({b for (a, b) in edges if a == m})
+        top = sorted((s for f in fs for s in f.symbols if s[1] in ("class", "type")), key=lambda s: s[2])[:3]
+        print(f"  {m + '/' if m != '(root)' else m:<28} {len(fs):>4} file{'s' if len(fs) != 1 else ' '} {sum(len(f.lines) for f in fs):>8,} lines"
+              + (f"  {D}→ {', '.join(uses[:5])}{'…' if len(uses) > 5 else ''}{N}" if uses else "")
+              + (f"  {D}[{', '.join(s[0] for s in top)}]{N}" if top else ""))
+    entries = entry_points(repo)
+    if entries:
+        print("\n" + B + "Entry points" + N)
+        for e in entries[:12]:
+            print(f"  {e['path']}  {D}{e['why']}{N}")
+    cmds = commands(repo)
+    if cmds:
+        print("\n" + B + "Commands documented in the repository" + N)
+        for c in cmds[:12]:
+            print(f"  {c['command']}  {D}({c['source']}){N}")
+    hot = git_activity(repo)
+    if hot:
+        print("\n" + B + "Most changed files (6 months)" + N)
+        for p, n in hot[:8]:
+            print(f"  {p}  {D}{n} commits{N}")
+    print("\n" + B + "Module dependencies (Mermaid)" + N)
+    print(mermaid_modules(repo))
+
+
+def show_answer(res):
+    if not res.get("found"):
+        print(f"\n{Y}Not found in the code that was read.{N} {res.get('answer', '')}\n")
+    else:
+        print(f"\n{res['answer']}\n")
+    for c in res["checks"]:
+        mark = f"{G}✓{N}" if c["status"] == "ok" else f"{R}✗{N}"
+        moved = f" {D}(model said {c['moved_from']}){N}" if c["moved_from"] else ""
+        loc = f"{c['file']}:{c['start_line']}" + (f"-{c['end_line']}" if c["end_line"] > c["start_line"] else "")
+        print(f"  {mark} {loc}{moved}  {D}{' '.join(c['quote'].split())[:110]}{N}")
+    if res.get("unverified_names"):
+        print(f"  {Y}names not found in the repository: {', '.join(res['unverified_names'])}{N}")
+    if res["checks"]:
+        bad = sum(c["status"] != "ok" for c in res["checks"])
+        print("\n  " + (f"{G}every cited line was found in the code{N}" if not bad else
+                        f"{R}{bad} citation(s) could not be found in the code — treat those claims with care{N}"))
+    print(f"  {D}read {len(res['files_read'])} files{' (searched twice)' if res.get('searches', 1) > 1 else ''}{N}\n")
+
+
+def show_explain(res):
+    what = f"{res['symbol']} ({res['file']}:{res['lines'][0]})" if res["symbol"] else res["file"]
+    print(f"\n{B}{what}{N}\n\n{res['summary']}\n")
+    for i, s in enumerate(res["steps"], 1):
+        mark = f"{G}✓{N}" if s["status"] == "ok" else f"{R}✗{N}"
+        print(f"{i}. {mark} {B}{res['file']}:{s['start_line']}{N}  {D}{s['quote'].strip()[:100]}{N}\n   {s['text']}")
+    if res["watch_out"]:
+        print(f"\n{B}Watch out{N}")
+        for w in res["watch_out"]:
+            print(f"  • {w}")
+    if res["used_by"] or res["uses"]:
+        print(f"\n{D}uses: {', '.join(res['uses'][:8]) or '—'}\nused by: {', '.join(res['used_by'][:8]) or '—'}{N}")
+    if res["unverified"]:
+        print(f"{Y}names not found in the repository: {', '.join(res['unverified'])}{N}")
+    print()
+
+
+def find_repo_root(path):
+    d = os.path.dirname(os.path.abspath(path)) if os.path.isfile(path) else os.path.abspath(path)
+    r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="codeguide", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
+    ap.add_argument("--model", default=argparse.SUPPRESS, help="coder, fast or chat (default: the loaded model)")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="machine-readable output")
+    ap.add_argument("--include-vendored", action="store_true", default=argparse.SUPPRESS,
+                    help="also read vendor/, third_party/, external/ …")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--model", default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--include-vendored", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--exclude", action="append", default=argparse.SUPPRESS, metavar="GLOB",
+                        help="leave out matching paths (repeatable), e.g. --exclude 'generated/*'")
+    p = sub.add_parser("map", parents=[common], help="instant overview, no LLM")
+    p.add_argument("dir", nargs="?", default=".")
+    p = sub.add_parser("docs", parents=[common], help="write onboarding docs")
+    p.add_argument("dir", nargs="?", default=".")
+    p.add_argument("--out", help="output folder (default: ./codeguide-<repo name>)")
+    p.add_argument("--max-files", type=int, default=250, help="summarise at most this many files, most important first")
+    p = sub.add_parser("ask", parents=[common], help="answer one question with file:line citations")
+    p.add_argument("args", nargs="+", metavar="[DIR] QUESTION")
+    p = sub.add_parser("chat", parents=[common], help="interactive questions")
+    p.add_argument("dir", nargs="?", default=".")
+    p = sub.add_parser("diff", parents=[common], help="explain changes: a branch (default), a range, or uncommitted work")
+    p.add_argument("dir", nargs="?", default=".")
+    p.add_argument("--base", help="compare from this ref (default: where the branch left main, else the parent commit)")
+    p.add_argument("--head", help="compare to this ref (default: HEAD)")
+    p.add_argument("--uncommitted", action="store_true", help="explain the work not committed yet (staged, unstaged, untracked)")
+    p = sub.add_parser("explain", parents=[common], help="walk through a file or a symbol: FILE or FILE:SYMBOL")
+    p.add_argument("target")
+    p.add_argument("--repo", help="repository root (default: the git root, else the current folder)")
+    a = ap.parse_args()
+    as_json, vendored, model_arg = getattr(a, "json", False), getattr(a, "include_vendored", False), getattr(a, "model", None)
+    excl = getattr(a, "exclude", [])
+    scan_ = lambda d: scan(d, vendored, excl)  # noqa: E731
+
+    if a.cmd == "map":
+        repo = scan_(a.dir)
+        if as_json:
+            print(json.dumps({"root": repo.root, "files": len(repo.files), "modules": {m: [f.path for f in fs] for m, fs in repo.modules.items()},
+                              "module_edges": [{"from": x, "to": y, "imports": n} for (x, y), n in repo.module_edges().items()],
+                              "entry_points": entry_points(repo), "commands": commands(repo), "mermaid": mermaid_modules(repo)}, indent=1))
+        else:
+            print_map(repo)
+        return 0
+    if a.cmd == "docs":
+        repo = scan_(a.dir)
+        model = pick_model(model_arg)
+        out = os.path.abspath(a.out or f"codeguide-{repo.name}")
+        if os.path.commonpath([out, repo.root]) == repo.root and not a.out:
+            out = os.path.abspath(f"codeguide-{repo.name}")
+        res = write_docs(repo, model, out, max(1, a.max_files))
+        if as_json:
+            print(json.dumps(res, indent=1))
+        else:
+            print(f"\n{G}✓{N} wrote {', '.join(res['files'])} to {B}{out}{N} in {res['seconds']:.0f} s")
+            if res["unverified"]:
+                print(f"{Y}names the model used that are not in the repository (marked at the end of ARCHITECTURE.md): "
+                      f"{', '.join(res['unverified'])}{N}")
+        return 0
+    if a.cmd == "ask":
+        if len(a.args) >= 2 and os.path.isdir(a.args[0]):
+            d, q = a.args[0], " ".join(a.args[1:])
+        else:
+            d, q = ".", " ".join(a.args)
+        if not q.strip():
+            sys.exit("codeguide: the question is empty")
+        repo = scan_(d)
+        s = Session(repo, pick_model(model_arg))
+        if not as_json and not s.cached:
+            progress(f"{D}tip: run `codeguide docs` once: its file summaries make search and answers better{N}")
+        res = s.ask(q)
+        print(json.dumps(res, indent=1)) if as_json else show_answer(res)
+        return 0 if res["verified"] or not res["found"] else 1
+    if a.cmd == "chat":
+        repo = scan_(a.dir)
+        s = Session(repo, pick_model(model_arg))
+        print(f"Ask about {B}{repo.name}{N} ({len(repo.files)} files{', summaries cached' if s.cached else ''}). /quit to leave.\n")
+        while True:
+            try:
+                q = input(f"{B}?{N} ").strip()
+            except EOFError:
+                print()
+                return 0
+            if q in ("/q", "/quit", "/exit"):
+                return 0
+            if q:
+                show_answer(s.ask(q))
+    if a.cmd == "diff":
+        if not os.path.isdir(a.dir):
+            sys.exit(f"codeguide: not a folder: {a.dir}")
+        root = find_repo_root(a.dir)
+        if not root:
+            sys.exit(f"codeguide: not a git repository: {os.path.abspath(a.dir)}")
+        try:
+            res = explain_changes(root, pick_model(model_arg), a.base, a.head, a.uncommitted, repo=scan_(root))
+        except GitError as e:
+            sys.exit(f"codeguide: {e}")
+        print(json.dumps(res, indent=1)) if as_json else show_changes(res)
+        return 0 if res["verified"] else 1
+    if a.cmd == "explain":
+        target, symbol = a.target, None
+        if not os.path.exists(target) and ":" in target:
+            target, symbol = target.rsplit(":", 1)
+        if not os.path.isfile(target):
+            sys.exit(f"codeguide: file not found: {target}")
+        root = os.path.abspath(a.repo) if a.repo else (find_repo_root(target) or os.getcwd())
+        full = os.path.abspath(target)
+        if os.path.commonpath([full, root]) != root:
+            root = os.path.dirname(full)
+        repo = scan_(root)
+        res = explain(repo, pick_model(model_arg), os.path.relpath(full, root).replace(os.sep, "/"), symbol)
+        print(json.dumps(res, indent=1)) if as_json else show_explain(res)
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit("\ncancelled")
+    except BrokenPipeError:
+        pass

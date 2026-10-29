@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=codeguide
+GenericName=Explain a codebase
+Comment=Explore a repository and ask about its code with the local LLM; every citation is checked
+Exec=/home/malaipaneer/.local/bin/codeguide-ui %f
+Icon=/home/malaipaneer/Desktop/llamacpp-setup/projects/codebase-guide/ui/icon.svg
+Terminal=false
+Categories=Development;
+Keywords=code;repository;architecture;docs;llm;ask;

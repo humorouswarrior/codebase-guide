@@ -1,0 +1,927 @@
+{
+ "summary": {
+  "model": "chat",
+  "questions": 35,
+  "answerable_correct": 26,
+  "answerable": 29,
+  "unanswerable_correct": 6,
+  "unanswerable": 6,
+  "hallucinated": 0,
+  "right_file_cited": 26,
+  "citations_all_ok": 34,
+  "retrieved": 28,
+  "retrieved_question_only": 29,
+  "avg_seconds": 16.3,
+  "by_repo": {
+   "fixture": "18/19",
+   "gguf": "7/7",
+   "setup": "7/9"
+  },
+  "docs": []
+ },
+ "results": [
+  {
+   "repo": "fixture",
+   "question": "Which environment variable sets the database location, and what is the default?",
+   "seconds": 10.1,
+   "answerable": true,
+   "answer": "The environment variable `LEDGER_DB_PATH` sets the database location. The default value is `~/.lumen/ledger.db`.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/config.py",
+     4,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "How many times does the sync worker retry before giving up?",
+   "seconds": 8.6,
+   "answerable": true,
+   "answer": "The sync worker retries up to 7 times before raising a `RuntimeError`.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/sync/worker.py",
+     7,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "How are passwords hashed?",
+   "seconds": 10.7,
+   "answerable": true,
+   "answer": "Passwords are stored as salted scrypt hashes. The `hash_secret` function generates a 16-byte salt and uses `hashlib.scrypt` with parameters `n=2**15`, `r=8`, `p=1`, and `dklen=32` to produce a digest, returning the concatenated salt and digest.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/auth/passwords.py",
+     1,
+     "ok"
+    ],
+    [
+     "ledger/auth/passwords.py",
+     7,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Which HTTP header carries the session token?",
+   "seconds": 10.4,
+   "answerable": true,
+   "answer": "The session token is carried in the `X-Lumen-Session` header.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/auth/sessions.py",
+     6,
+     "ok"
+    ],
+    [
+     "web/src/api.js",
+     6,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "How long does a session stay valid?",
+   "seconds": 8.5,
+   "answerable": true,
+   "answer": "A session stays valid for 12 hours, as defined by the `SESSION_TTL` constant.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/auth/sessions.py",
+     5,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "What happens to the leftover cent when a bill is split evenly?",
+   "seconds": 11.1,
+   "answerable": true,
+   "answer": "The leftover cent is added to the share of the member whose name sorts first alphabetically.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/billing/splits.py",
+     7,
+     "ok"
+    ],
+    [
+     "ledger/billing/splits.py",
+     13,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Which rounding mode is used for money?",
+   "seconds": 9.7,
+   "answerable": true,
+   "answer": "The project uses Banker's rounding (round half even) to ensure that splitting many bills does not drift upwards.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/billing/rounding.py",
+     1,
+     "ok"
+    ],
+    [
+     "ledger/billing/rounding.py",
+     2,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Which port does the API server listen on by default?",
+   "seconds": 8.7,
+   "answerable": true,
+   "answer": "The API server listens on port 8423 by default.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/server.py",
+     7,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "What is the largest amount a single entry can have?",
+   "seconds": 11.3,
+   "answerable": true,
+   "answer": "The maximum amount for a single entry is 250,000.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/api/schemas.py",
+     6,
+     "ok"
+    ],
+    [
+     "ledger/api/schemas.py",
+     18,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "How does the web frontend format money?",
+   "seconds": 8.9,
+   "answerable": true,
+   "answer": "The web frontend formats money using the `formatCurrency` function in `web/src/format.js`, which uses the `Intl.NumberFormat` API to format amounts as Norwegian Krone (NOK).",
+   "found": true,
+   "citations": [
+    [
+     "web/src/format.js",
+     2,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": false,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Where does the backup script copy the data?",
+   "seconds": 8.2,
+   "answerable": true,
+   "answer": "The backup script copies the data to the vault disk at `/mnt/vault/lumen-$(date +%F)/`.",
+   "found": true,
+   "citations": [
+    [
+     "scripts/backup.sh",
+     4,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Why does the database use WAL mode?",
+   "seconds": 8.2,
+   "answerable": true,
+   "answer": "The database uses SQLite's write-ahead log (WAL) mode to allow the sync worker to read entries while the API writes new ones without encountering \"database is locked\" errors.",
+   "found": true,
+   "citations": [
+    [
+     "docs/DECISIONS.md",
+     5,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Which function handles requests to /v2/settle?",
+   "seconds": 11.1,
+   "answerable": true,
+   "answer": "The `settle_up` function handles requests to `/v2/settle`.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/api/routes.py",
+     15,
+     "ok"
+    ],
+    [
+     "ledger/api/routes.py",
+     41,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "When the web app loads entries, which server function answers that request?",
+   "seconds": 14.1,
+   "answerable": true,
+   "answer": "The `list_entries` function in `ledger/api/routes.py` answers the request for entries.",
+   "found": true,
+   "citations": [
+    [
+     "web/src/api.js",
+     5,
+     "ok"
+    ],
+    [
+     "ledger/api/routes.py",
+     13,
+     "ok"
+    ],
+    [
+     "ledger/api/routes.py",
+     31,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "How long does the sync worker wait between failed attempts?",
+   "seconds": 10.0,
+   "answerable": true,
+   "answer": "The sync worker waits for 45 seconds between failed attempts, as defined by the `BACKOFF_SECONDS` constant.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/sync/worker.py",
+     8,
+     "ok"
+    ],
+    [
+     "ledger/sync/worker.py",
+     18,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "What command-line subcommands does the lumen tool have?",
+   "seconds": 10.2,
+   "answerable": true,
+   "answer": "The `lumen` tool has the following subcommands: `add`, `balance`, and `export`.",
+   "found": true,
+   "citations": [
+    [
+     "ledger/cli.py",
+     12,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Where is the GraphQL schema defined?",
+   "seconds": 11.2,
+   "answerable": false,
+   "answer": "The provided code does not contain a GraphQL schema. The repository appears to use a REST API, as evidenced by the `ledger/api/routes.py` file which defines URL routes like `GET /v2/entries` and `POST /v2/settle`.",
+   "found": false,
+   "citations": [
+    [
+     "ledger/api/routes.py",
+     11,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "Which function sends SMS notifications?",
+   "seconds": 5.9,
+   "answerable": false,
+   "answer": "I could not find any code related to sending SMS notifications in the provided snippets. The code only shows a `health` check and a `require_session` authentication wrapper.",
+   "found": false,
+   "citations": [],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "fixture",
+   "question": "What is the Redis cache timeout?",
+   "seconds": 9.2,
+   "answerable": false,
+   "answer": "I could not find any information regarding a Redis cache timeout in the provided code. The repository map and code snippets do not mention Redis.",
+   "found": false,
+   "citations": [],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "gguf",
+   "question": "Which class writes GGUF files?",
+   "seconds": 19.8,
+   "answerable": true,
+   "answer": "The `GGUFWriter` class is used to construct and write GGUF files, including handling metadata, tensors, and sharding.",
+   "found": true,
+   "citations": [
+    [
+     "gguf/gguf_writer.py",
+     186,
+     "ok"
+    ],
+    [
+     "gguf/gguf_writer.py",
+     443,
+     "ok"
+    ],
+    [
+     "gguf/scripts/gguf_editor_gui.py",
+     1503,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "gguf",
+   "question": "Which class reads a GGUF file?",
+   "seconds": 20.2,
+   "answerable": true,
+   "answer": "The `GGUFReader` class is used to read and parse GGUF files.",
+   "found": true,
+   "citations": [
+    [
+     "examples/reader.py",
+     11,
+     "ok"
+    ],
+    [
+     "gguf/scripts/gguf_convert_endian.py",
+     141,
+     "ok"
+    ],
+    [
+     "gguf/scripts/gguf_dump.py",
+     462,
+     "ok"
+    ],
+    [
+     "gguf/scripts/gguf_hash.py",
+     97,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": false,
+   "retrieved": false,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "gguf",
+   "question": "Where are tensor names mapped to the names used by each model architecture?",
+   "seconds": 25.0,
+   "answerable": true,
+   "answer": "Tensor names are mapped to standardized internal types and architecture-specific names in `gguf/tensor_mapping.py` via the `TensorNameMap` class, which uses `mappings_cfg` to associate `MODEL_TENSOR` types with various string keys used by different architectures.",
+   "found": true,
+   "citations": [
+    [
+     "gguf/tensor_mapping.py",
+     8,
+     "ok"
+    ],
+    [
+     "gguf/tensor_mapping.py",
+     3083,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "gguf",
+   "question": "What magic number identifies a GGUF file?",
+   "seconds": 15.5,
+   "answerable": true,
+   "answer": "The magic number that identifies a GGUF file is `0x46554747` (which corresponds to the string \"GGUF\").",
+   "found": true,
+   "citations": [
+    [
+     "gguf/constants.py",
+     10,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "gguf",
+   "question": "What is the default alignment for tensor data?",
+   "seconds": 17.6,
+   "answerable": true,
+   "answer": "The default alignment for GGUF data is 32.",
+   "found": true,
+   "citations": [
+    [
+     "gguf/constants.py",
+     12,
+     "ok"
+    ],
+    [
+     "gguf/gguf_reader.py",
+     119,
+     "ok"
+    ],
+    [
+     "gguf/gguf_writer.py",
+     95,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "gguf",
+   "question": "Which function prints a file's metadata in gguf-dump?",
+   "seconds": 17.2,
+   "answerable": true,
+   "answer": "The function `dump_metadata` (lines 32-102) prints the key/value pairs and tensor information from a GGUF file to the console. Additionally, `dump_metadata_json` (lines 69-102) prints the metadata and tensor information in JSON format to `sys.stdout`.",
+   "found": true,
+   "citations": [
+    [
+     "gguf/scripts/gguf_dump.py",
+     32,
+     "ok"
+    ],
+    [
+     "gguf/scripts/gguf_dump.py",
+     69,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "gguf",
+   "question": "Which function uploads a model to the Hugging Face Hub?",
+   "seconds": 33.4,
+   "answerable": false,
+   "answer": "The provided code does not contain a function that uploads a model to the Hugging Face Hub. The `SafetensorRemote` class in `gguf/utility.py` handles reading remote files, and `gguf/metadata.py` handles extracting metadata, but there is no upload functionality shown.",
+   "found": false,
+   "citations": [
+    [
+     "gguf/utility.py",
+     93,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 2,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "How does `llm start` limit the server's memory use?",
+   "seconds": 22.2,
+   "answerable": true,
+   "answer": "The `llm start` command limits the server's memory by running it as a systemd user unit with a specific memory limit. It sets the `MemoryMax` property to a value defined by the `LLM_MEMORY_MAX` environment variable (defaulting to 11 GB).",
+   "found": true,
+   "citations": [
+    [
+     "bin/llm",
+     168,
+     "ok"
+    ],
+    [
+     "README.md",
+     301,
+     "ok"
+    ],
+    [
+     "README.md",
+     1047,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "Where does doc-chat check that quotes really appear in the document?",
+   "seconds": 22.2,
+   "answerable": true,
+   "answer": "The `check` function in `projects/doc-chat/docchat` iterates through the citations provided in the answer and uses the `quote_in` function to verify if each quote exists in the document pages.",
+   "found": true,
+   "citations": [
+    [
+     "projects/doc-chat/docchat",
+     396,
+     "ok"
+    ],
+    [
+     "projects/doc-chat/docchat",
+     401,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "How does git-ai-commit detect breaking changes?",
+   "seconds": 28.9,
+   "answerable": true,
+   "answer": "The tool detects breaking changes by analyzing the staged diff for Python and JS/TS files. It identifies 'certain' breaking changes when a public function has its parameters reduced (removed) or when a public function is removed entirely without a replacement. It ignores private functions (those starting with `_`) and treats renames as hints rather than certain breaks.",
+   "found": true,
+   "citations": [
+    [
+     "projects/commit-writer/git-ai-commit",
+     98,
+     "ok"
+    ],
+    [
+     "projects/commit-writer/git-ai-commit",
+     99,
+     "ok"
+    ],
+    [
+     "projects/commit-writer/git-ai-commit",
+     111,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": false,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "Which port does docchat-ui use by default?",
+   "seconds": 13.9,
+   "answerable": true,
+   "answer": "The `docchat-ui` tool uses port `8765` by default.",
+   "found": true,
+   "citations": [
+    [
+     "projects/doc-chat/docchat-ui",
+     709,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "How does qbuild make sure a query can never change the user's database?",
+   "seconds": 23.9,
+   "answerable": true,
+   "answer": "The tool ensures database safety by opening the database in read-only mode (`file:\u2026?mode=ro`) and by rejecting any SQL that contains data-changing keywords (like `DELETE`, `UPDATE`, `INSERT`, `DROP`, `ALTER`, or `PRAGMA`). While these commands are allowed to be written and tested against throwaway in-memory sample data, they are never executed against the user's actual database.",
+   "found": true,
+   "citations": [
+    [
+     "projects/query-builder/README.md",
+     114,
+     "ok"
+    ],
+    [
+     "projects/query-builder/README.md",
+     115,
+     "ok"
+    ],
+    [
+     "projects/query-builder/HOW-TO-USE.md",
+     131,
+     "ok"
+    ],
+    [
+     "projects/query-builder/HOW-TO-USE.md",
+     132,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": false,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "What is the default size of llama-server's prompt cache in RAM?",
+   "seconds": 25.2,
+   "answerable": true,
+   "answer": "The default size for llama-server's prompt cache is 8 GB.",
+   "found": true,
+   "citations": [
+    [
+     "README.md",
+     302,
+     "missing"
+    ]
+   ],
+   "citations_ok": false,
+   "searches": 1,
+   "correct": false,
+   "right_file": false,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "Which models does the setup define presets for?",
+   "seconds": 40.0,
+   "answerable": true,
+   "answer": "The setup defines presets for the following models:\n\n- `coder`: Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf (14.1 GB)\n- `fast`: gpt-oss-20b-MXFP4.gguf (12.1 GB)\n- `chat`: gemma-4-12b-it-Q4_K_M.gguf (7.1 GB)\n\nIn router mode, these models are picked per request based on the model name provided in the request.",
+   "found": true,
+   "citations": [
+    [
+     "README.md",
+     1165,
+     "ok"
+    ],
+    [
+     "README.md",
+     1167,
+     "ok"
+    ],
+    [
+     "README.md",
+     1168,
+     "ok"
+    ],
+    [
+     "README.md",
+     247,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 1,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "Which file defines the Kubernetes deployment?",
+   "seconds": 23.5,
+   "answerable": false,
+   "answer": "The provided code does not contain a Kubernetes deployment definition. The repository appears to focus on local LLM tools, CLI utilities, and Python scripts rather than container orchestration.",
+   "found": false,
+   "citations": [],
+   "citations_ok": true,
+   "searches": 2,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  },
+  {
+   "repo": "setup",
+   "question": "Where is the OAuth login implemented?",
+   "seconds": 35.4,
+   "answerable": false,
+   "answer": "The provided code does not contain an implementation for OAuth login. However, `README.md` mentions that for the Claude Code extension, you should 'Disable Login Prompt' in the settings if it appears (line 380). Additionally, `docs/HOW-IT-WORKS.md` notes that `ANTHROPIC_AUTH_TOKEN` is set to `local` because the local server ignores credentials (line 665).",
+   "found": false,
+   "citations": [
+    [
+     "README.md",
+     380,
+     "ok"
+    ],
+    [
+     "docs/HOW-IT-WORKS.md",
+     665,
+     "ok"
+    ]
+   ],
+   "citations_ok": true,
+   "searches": 2,
+   "correct": true,
+   "right_file": true,
+   "retrieved": true,
+   "retrieved_question_only": true,
+   "hallucinated": false
+  }
+ ],
+ "docs": []
+}
