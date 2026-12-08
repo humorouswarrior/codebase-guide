@@ -1,6 +1,6 @@
 # "Explain my codebase": `codeguide`
 
-**Project 4.8** from [PROJECT-IDEAS](../../docs/PROJECT-IDEAS.md#48-explain-my-codebase-onboarding-tool-). Point it at a repository and get:
+**Project 4.8** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#48-explain-my-codebase-onboarding-tool-). Point it at a repository and get:
 - an instant **map** (structure, entry points, commands, a dependency diagram);
 - generated **onboarding docs** (architecture, module guides, what to read first);
 - **answers to questions** that cite `file:line`, with every cited line checked against the code;
@@ -177,7 +177,7 @@ Per repository with `coder`: invented repository 18/19, gguf-py 7/7, this setup 
 | File summaries in the search index (ablation, offline) | the idea needed embeddings: is meaning-based search missing? | right file found 29/29 + 8/8 paraphrased questions with or without them on these repositories; they help where a question describes what a file *does* (unit test) | ✅ (and no embedding model needed) |
 | A stricter evaluation key | the magic-number question accepted the word "gguf", which every answer contains; answers that never gave the value counted as correct | re-scored: `coder` 28 → 27, `fast` 26 → 25 (`chat` gave the value) | ✅ (the eval was wrong) |
 | Long lines capped at 300 characters when shown; huge functions cut by size | **found by the llama.cpp spot check**: a question crashed with "context too big" (embedded data lines thousands of characters long) | no crash; plus a fallback that retries with half the code (test) | ✅ |
-| **Inverted index + memoized identifier splitting** (2026-10-29) | **found by the MCP server's benchmark** ([project 7.1](../mcp-server/README.md)): every query scored all 27,412 code sections of llama.cpp (19 ms in pure Python), and building the index split the same identifiers 4 million times | query 19 → **1.4 ms**, index build 5.2 → **2.0 s**; rankings, selected code and words **identical** to before (compared on 3 repositories); all tests pass | ✅ |
+| **Inverted index + memoized identifier splitting** (2026-10-29) | **found by the MCP server's benchmark** ([project 7.1](https://github.com/humorouswarrior/llm-mcp/blob/main/README.md)): every query scored all 27,412 code sections of llama.cpp (19 ms in pure Python), and building the index split the same identifiers 4 million times | query 19 → **1.4 ms**, index build 5.2 → **2.0 s**; rankings, selected code and words **identical** to before (compared on 3 repositories); all tests pass | ✅ |
 | "Empty" means no content at all | **found while building the web interface**: a short README (a heading counted as a comment) and `scripts/backup.sh` (two commands under comments, holding one of the evaluation's facts) were labelled "Empty file."; so was gguf-py's re-exporting `tests/__init__.py` | only files with no real line count as empty (regression tests) | ✅ |
 | `path:line` in an answer is a place, not a name | **found by the web interface tests**: an answer that wrote `` `ledger/server.py:7` `` was flagged as naming an unknown file. That forced two needless retries and marked a correct, fully cited answer "unverified" (about 1 run in 5 on that question) | the line suffix is ignored by the name check; an invented `path:line` is still caught (regression test) | ✅ |
 
@@ -212,7 +212,7 @@ projects/codebase-guide/
 ├── HOW-IT-WORKS.md        internals: scanning, docs pipeline, Q&A, checks, speed, why no embeddings
 ├── codeguide              the tool (Python 3 standard library) → ~/.local/bin/codeguide
 ├── codeguide-ui           the web interface server → ~/.local/bin/codeguide-ui
-├── ui/                    index.html (the whole page), icon.svg, codeguide.desktop (→ ~/.local/share/applications), screenshot.png
+├── ui/                    index.html (the whole page), icon.svg, codeguide.desktop (install: sed "s|@HOME@|$HOME|g" ui/codeguide.desktop > ~/.local/share/applications/codeguide.desktop), screenshot.png
 └── tests/
     ├── test_codeguide.py  34 tests: 24 offline + 4 for diff (offline) + 6 end-to-end with the model
     ├── test_ui.py         26 tests of the web interface: 14 API, 3 with the model, 9 in headless Brave

@@ -1432,16 +1432,25 @@ class Session:
 
 
 # ── explain one file / symbol ──────────────────────────────────────────────────
-def explain(repo, model, path, symbol=None):
+def explain_target(repo, path, symbol=None):
+    """The file and symbol `explain` will read; exits with a clear message if either doesn't exist.
+    Needs no model, so callers can check the target before looking for the LLM server."""
     f = repo.by_path.get(path)
     if not f:
         sys.exit(f"codeguide: {path} is not a source file of {repo.root}")
-    load_cached_summaries(repo, model)
+    hit = None
     if symbol:
         hit = next((s for s in f.symbols if s[0] == symbol or s[0].split(".")[-1] == symbol), None)
         if not hit:
             names = ", ".join(s[0] for s in f.symbols[:30])
             sys.exit(f"codeguide: no definition named {symbol!r} in {path}" + (f" (found: {names})" if names else ""))
+    return f, hit
+
+
+def explain(repo, model, path, symbol=None):
+    f, hit = explain_target(repo, path, symbol)
+    load_cached_summaries(repo, model)
+    if symbol:
         a, b = hit[2], min(hit[3], hit[2] + 400)
     else:
         a, b = 1, len(f.lines) if len(f.text) <= 60_000 else 1
@@ -2073,7 +2082,9 @@ def main():
         if os.path.commonpath([full, root]) != root:
             root = os.path.dirname(full)
         repo = scan_(root)
-        res = explain(repo, pick_model(model_arg), os.path.relpath(full, root).replace(os.sep, "/"), symbol)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        explain_target(repo, rel, symbol)  # a wrong file/name is reported even when no server runs
+        res = explain(repo, pick_model(model_arg), rel, symbol)
         print(json.dumps(res, indent=1)) if as_json else show_explain(res)
         return 0
 
