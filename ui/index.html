@@ -43,6 +43,8 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
+body.demo #open-btn, body.demo #welcome-open, body.demo #rescan-btn, body.demo #editor-btn, body.demo #open-editor,
+body.demo #docs-reveal, body.demo #docs-regen, body.demo [data-remove], body.demo .docnav .meta .mono { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
@@ -925,17 +927,28 @@ function drawGraph(mods, edges, onPick, maxNodes = 16) {
 }
 
 // ── status, repositories ─────────────────────────────────────────────────────
+const modelReady = () => { const b = S.status?.backends; return b && b.cloud && S.model === b.cloud_model ? true : !!S.status?.server; };
 async function loadStatus() {
   try { S.status = await api("status"); } catch (e) { S.status = { server: false, models: [], repos: [] }; }
   S.repos = S.status.repos || [];
   const p = $("#server-pill");
   const st = S.status;
-  p.innerHTML = !st.server ? `<span class="dot bad"></span><span title="Start it with: llm start">LLM server offline</span>`
+  const b = st.backends || { local: st.server, cloud: false }, cm = b.cloud_model;
+  document.body.classList.toggle("demo", !!st.demo);
+  if (st.demo) {
+    $("#welcome h1").textContent = "Explore a codebase";
+    $("#welcome .lead").textContent = "Pick one of the repositories on the left: they're my own open-source projects. You get the map and dependency diagram, onboarding docs, and answers that cite the exact lines, each one checked against the code. "
+      + `Your questions are visible only to you and are forgotten ${st.ttl_minutes || 60} minutes after your last one.`;
+  }
+  // the model menu: the local server's models, plus the cloud model when a key is configured
+  const ids = [...(b.local ? (st.models.length ? st.models.map(m => m.id) : ["coder", "fast", "chat"]) : st.demo ? [] : ["coder", "fast", "chat"]), ...(b.cloud ? [cm] : [])];
+  if (!S.model || !ids.includes(S.model)) S.model = ids.includes(st.default) ? st.default : st.loaded || (ids.includes("coder") ? "coder" : ids[0]);
+  const isCloud = b.cloud && S.model === cm;
+  p.innerHTML = isCloud ? `<span class="dot ok"></span><span>Cloud · ${esc(cm.split("/").pop())}</span>`
+    : !st.server ? `<span class="dot bad"></span><span title="Start it with: llm start">LLM server offline</span>`
     : st.loaded ? `<span class="dot ok"></span><span>${esc(st.loaded)} loaded</span>` : `<span class="dot warn"></span><span>server up · no model loaded</span>`;
   const sel = $("#model");
-  const ids = st.models.length ? st.models.map(m => m.id) : ["coder", "fast", "chat"];
-  if (!S.model || !ids.includes(S.model)) S.model = st.loaded || (ids.includes("coder") ? "coder" : ids[0]);
-  sel.innerHTML = ids.map(id => `<option value="${esc(id)}"${id === S.model ? " selected" : ""}>${esc(id)}${st.models.find(m => m.id === id && m.status === "loaded") ? " ·  loaded" : ""}</option>`).join("");
+  sel.innerHTML = ids.map(id => `<option value="${esc(id)}"${id === S.model ? " selected" : ""}>${id === cm ? `Cloud · ${esc(cm.split("/").pop())}` : esc(id)}${st.models.find(m => m.id === id && m.status === "loaded") ? " ·  loaded" : ""}</option>`).join("");
   $("#editor-btn").title = st.editor ? "Open the repository in VS Code" : "Open the repository folder";
   renderRepoList();
 }
@@ -1051,7 +1064,7 @@ window.addEventListener("hashchange", () => { if (location.hash !== routed) rout
 // ── welcome & open dialog ────────────────────────────────────────────────────
 let suggCache = null;
 async function suggList(el, onPick) {
-  if (!suggCache) { try { suggCache = await api("suggest"); } catch (e) { suggCache = []; } }
+  if (!suggCache) { try { suggCache = S.status?.demo ? [] : await api("suggest"); } catch (e) { suggCache = []; } }
   const known = new Set(S.repos.map(r => r.path));
   const items = suggCache.filter(s => !known.has(s.path)).slice(0, 8);
   el.innerHTML = items.length ? `<div class="sugg-title">Git repositories on this computer</div><div class="sugg">${items.map(s =>
@@ -1273,6 +1286,7 @@ $("#rescan-btn").onclick = async () => {
 };
 $("#model").onchange = async e => {
   S.model = e.target.value;
+  loadStatus();
   if (S.repo) { const keep = S.file?.path; S._tree = null; await loadRepo(); showTab(S.tab, { path: keep }); }
 };
 
@@ -1482,6 +1496,10 @@ function renderDocsEmpty(again) {
   const o = S.ov, todo = o.summarisable - o.summarised;
   const el = $("#tab-docs");
   el.style.overflow = "auto";
+  if (S.status.demo) {
+    el.innerHTML = `<div class="docs-empty"><h2>The docs are being written</h2><p>This demo writes each repository's onboarding docs once, with the cloud model, when the server starts. Check back in a minute or two; the Overview, Files and Ask tabs work in the meantime.</p></div>`;
+    return;
+  }
   el.innerHTML = `<div class="docs-empty">
     <h2>${again ? "Regenerate the docs" : "Generate onboarding docs"}</h2>
     <p>The model reads every file once, writes a one-line summary of each, then a guide per module and an architecture overview. Summaries are cached by content: a rerun only redoes files that changed.</p>
@@ -1493,8 +1511,8 @@ function renderDocsEmpty(again) {
         <label>Summarise at most<input class="field num" id="gen-max" type="number" min="1" value="250" style="width:110px"></label>
         <label style="flex:1;min-width:220px">Output folder<input class="field mono" id="gen-out" placeholder="${esc(shortPath(S.docs?.out || ""))}" value="${esc(S.docs?.exists && S.docs.out && !S.docs.out.startsWith(S.status.data) ? S.docs.out : "")}" spellcheck="false" style="font-size:12.5px"></label>
       </div>
-      <div class="row"><button class="btn primary" type="submit"${S.status.server ? "" : " disabled"}>${icon("doc")}Generate docs</button>${again ? `<button class="btn ghost" type="button" id="gen-back">Back to the docs</button>` : ""}
-        ${S.status.server ? "" : `<span class="warnline" style="margin:0;align-self:center">${icon("alert")}The LLM server is not running: <code>llm start</code></span>`}</div>
+      <div class="row"><button class="btn primary" type="submit"${modelReady() ? "" : " disabled"}>${icon("doc")}Generate docs</button>${again ? `<button class="btn ghost" type="button" id="gen-back">Back to the docs</button>` : ""}
+        ${modelReady() ? "" : `<span class="warnline" style="margin:0;align-self:center">${icon("alert")}The LLM server is not running: <code>llm start</code></span>`}</div>
     </form></div>`;
   $("#gen-form").onsubmit = async e => {
     e.preventDefault();

@@ -266,6 +266,108 @@ class Api(unittest.TestCase):
         self.assertEqual(ev, {"type": "error", "error": "the model did not return a valid answer; try again"})
 
 
+class Demo(unittest.TestCase):
+    """Public-demo mode (CODEGUIDE_UI_DEMO=1): fixed repositories, private per-visitor questions, server-side
+    features off, the cloud model, rate limits. The model is replaced by a stub, so no network is used."""
+
+    A, B = {"Cookie": "cgv=" + "a" * 32}, {"Cookie": "cgv=" + "b" * 32}
+
+    class FakeSession:
+        def __init__(self, repo, model):
+            self.repo, self.model, self.history = repo, model, []
+
+        def ask(self, question):
+            self.history.append((question, "stub"))
+            return {"answer": f"stub answer to {question!r} after {len(self.history) - 1} earlier", "checks": []}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.saved = {k: getattr(ui, k) for k in ("DEMO", "DEMO_REPOS", "LIMITER")}
+        cls.saved_session, cls.saved_docs = ui.cg.Session, ui.App.docs
+        cls.docs_calls = []
+        ui.cg.Session = cls.FakeSession
+        ui.App.docs = lambda self, ws, model, mf, out: cls.docs_calls.append((ws.meta["name"], model, mf))
+        os.environ["LLM_CLOUD_KEY"] = "not-a-real-key"
+        ui.DEMO, ui.DEMO_REPOS, ui.LIMITER = True, [tiny_repo()], ui.Limiter(3, 4, 100)
+        cls.s = Server()
+        cls.repo = cls.s.req("/api/status", headers=cls.A)[1]["repos"][0]["id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.stop()
+        for k, v in cls.saved.items():
+            setattr(ui, k, v)
+        ui.cg.Session, ui.App.docs = cls.saved_session, cls.saved_docs
+        del os.environ["LLM_CLOUD_KEY"]
+
+    def ask(self, who, q, xff="203.0.113.1"):
+        code, j = self.s.req("/api/ask", {"repo": self.repo, "question": q}, headers={**who, "X-Forwarded-For": xff})
+        if code != 200:
+            return code, j
+        r = urllib.request.Request(f"{self.s.base}/api/events?job={j['job']}&token={self.s.token}", headers=who)
+        with urllib.request.urlopen(r, timeout=60) as resp:
+            for line in resp:
+                if line.startswith(b"data: ") and json.loads(line[6:])["type"] in ("done", "error"):
+                    return code, json.loads(line[6:])
+        raise AssertionError("no result")
+
+    def test_fixed_repositories_with_docs_from_the_cloud_model(self):
+        st = self.s.req("/api/status", headers=self.A)[1]
+        self.assertTrue(st["demo"])
+        self.assertEqual([r["name"] for r in st["repos"]], ["tiny-notes"])
+        self.assertIsNone(st["data"])
+        self.assertEqual(st["default"], ui.cg.CLOUD_MODEL)
+        self.assertEqual(self.docs_calls, [("tiny-notes", ui.cg.CLOUD_MODEL, ui.DEMO_DOCS_FILES)])
+
+    def test_cookie_needed_and_set(self):
+        r = urllib.request.urlopen(self.s.base + "/", timeout=10)
+        self.assertRegex(r.headers["Set-Cookie"], r"^cgv=[0-9a-f]{32};.*HttpOnly; Secure; SameSite=Strict")
+        self.assertEqual(self.s.req("/api/status")[0], 403)
+
+    def test_server_side_features_are_off(self):
+        for path, body in (("open", {"path": ROOT}), ("remove", {"repo": self.repo}), ("rescan", {"repo": self.repo}),
+                           ("docs", {"repo": self.repo}), ("editor", {"repo": self.repo}), ("reveal", {"repo": self.repo})):
+            self.assertEqual(self.s.req("/api/" + path, body, headers=self.A)[0], 403, path)
+        for path in ("suggest", "complete?path=/"):
+            self.assertEqual(self.s.req("/api/" + path, headers=self.A)[0], 403, path)
+
+    def test_questions_are_private_and_answered_by_the_cloud_model(self):
+        c, d = {"Cookie": "cgv=" + "c" * 32}, {"Cookie": "cgv=" + "d" * 32}
+        code, ev = self.ask(c, "where are notes saved?", xff="203.0.113.21")
+        self.assertEqual(ev["type"], "done", ev)
+        turn = ev["result"]["turn"]
+        self.assertEqual((turn["model"], turn["backend"]), (ui.cg.CLOUD_MODEL, "cloud"))
+        _, ev = self.ask(c, "and how many are kept?", xff="203.0.113.21")
+        self.assertIn("after 1 earlier", ev["result"]["turn"]["result"]["answer"])  # follow-ups keep the context
+        self.assertEqual(len(self.s.req(f"/api/turns?repo={self.repo}", headers=c)[1]["turns"]), 2)
+        self.assertEqual(self.s.req(f"/api/turns?repo={self.repo}", headers=d)[1]["turns"], [])
+        self.assertEqual(ui.Handler.app.store.get(self.repo).meta["turns"], [])  # nothing written to disk
+        self.s.req("/api/clear", {"repo": self.repo}, headers=d)  # another visitor's clear doesn't touch c's questions
+        self.assertEqual(len(self.s.req(f"/api/turns?repo={self.repo}", headers=c)[1]["turns"]), 2)
+        ui.Handler.app.visits[(c["Cookie"][4:], self.repo)]["used"] -= 7200
+        ui.Handler.app.expire_visits(3600)
+        self.assertEqual(self.s.req(f"/api/turns?repo={self.repo}", headers=c)[1]["turns"], [])
+
+    def test_jobs_of_other_visitors_are_hidden(self):
+        e = {"Cookie": "cgv=" + "e" * 32}
+        code, j = self.s.req("/api/ask", {"repo": self.repo, "question": "q"}, headers={**e, "X-Forwarded-For": "203.0.113.31"})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.s.req("/api/cancel", {"job": j["job"]}, headers=self.B)[0], 404)
+        r = urllib.request.Request(f"{self.s.base}/api/events?job={j['job']}&token={self.s.token}", headers=self.B)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r, timeout=30)
+        cm.exception.close()
+        self.assertEqual(cm.exception.code, 404)
+
+    def test_rate_limit_by_address(self):
+        f = {"Cookie": "cgv=" + "f" * 32}
+        codes = [self.ask(f, "q", xff="203.0.113.41")[0] for _ in range(4)]
+        self.assertEqual(codes, [200, 200, 200, 429])
+        g = {"Cookie": "cgv=" + "0" * 32}  # a new cookie from the same address: still limited
+        self.assertEqual(self.ask(g, "q", xff="198.51.100.9, 203.0.113.41")[0], 429)
+        self.assertEqual(self.ask(g, "q", xff="203.0.113.42")[0], 200)
+
+
 @unittest.skipUnless(llm_up(), "llama-server not running (llm start)")
 class WithModel(unittest.TestCase):
     """Questions, explanations and docs through the API, against the real model."""

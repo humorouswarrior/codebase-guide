@@ -26,6 +26,63 @@ INDEX = os.path.join(HERE, "ui", "index.html")
 KEEP_EXPLAINS = 60
 DOC_ORDER = ["README.md", "ARCHITECTURE.md", "MODULES.md", "ONBOARDING.md", "FILES.md"]
 
+# Public-demo mode (CODEGUIDE_UI_DEMO=1), for hosting it on the internet: a fixed set of public repositories
+# (CODEGUIDE_UI_REPOS, comma-separated folders), each visitor's questions private to them (an anonymous cookie) and
+# forgotten an hour after their last use, nothing that touches the server's files beyond those repositories (no
+# opening folders, no generating docs, no editor), and rate limits that protect a free model quota.
+DEMO = os.environ.get("CODEGUIDE_UI_DEMO", "").lower() in ("1", "true", "yes")
+DEMO_HOSTS = {h.strip() for h in os.environ.get("CODEGUIDE_UI_HOSTS", "").split(",") if h.strip()}
+DEMO_REPOS = [os.path.expanduser(p.strip()) for p in os.environ.get("CODEGUIDE_UI_REPOS", "").split(",") if p.strip()]
+DEMO_TTL = int(os.environ.get("CODEGUIDE_UI_TTL", 3600))
+DEMO_DOCS_FILES = int(os.environ.get("CODEGUIDE_UI_DOCS_FILES", 60))
+DEMO_LIMITS = (int(os.environ.get("CODEGUIDE_UI_PER_MINUTE", 5)), int(os.environ.get("CODEGUIDE_UI_PER_DAY", 40)),
+               int(os.environ.get("CODEGUIDE_UI_GLOBAL_PER_DAY", 300)))
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
+def cloud_configured():
+    return bool(os.environ.get("LLM_CLOUD_KEY_FILE") or os.environ.get("LLM_CLOUD_KEY"))
+
+
+def backend_for(model):
+    """The cloud model's name selects the cloud backend; every other name is a model on the local server."""
+    return "cloud" if model == cg.CLOUD_MODEL and cloud_configured() else "local"
+
+
+def with_backend(model, fn):
+    def run(job):
+        with cg.use_backend(backend_for(model)):
+            return fn(job)
+    return run
+
+
+class Limiter:
+    """Questions per visitor per minute and per day, and for everyone per day (protects a free model quota)."""
+
+    def __init__(self, per_minute, per_day, global_day):
+        self.per_minute, self.per_day, self.global_day = per_minute, per_day, global_day
+        self.lock, self.recent, self.day, self.counts, self.total = threading.Lock(), {}, None, {}, 0
+
+    def check(self, who, cost=1):
+        now = time.time()
+        with self.lock:
+            today = int(now // 86400)
+            if today != self.day:
+                self.day, self.counts, self.total, self.recent = today, {}, 0, {}
+            if self.total + cost > self.global_day:
+                raise ApiError(429, "the demo has reached today's question limit; please try again tomorrow")
+            if self.counts.get(who, 0) + cost > self.per_day:
+                raise ApiError(429, f"you've reached the demo's limit of {self.per_day} questions today")
+            q = [t for t in self.recent.get(who, []) if now - t < 60]
+            if len(q) >= self.per_minute:
+                raise ApiError(429, f"too many questions in a minute; wait {int(60 - (now - q[0])) + 1} s")
+            self.recent[who] = q + [now]
+            self.counts[who] = self.counts.get(who, 0) + cost
+            self.total += cost
+
+
+LIMITER = Limiter(*DEMO_LIMITS)
+
 
 class ApiError(Exception):
     def __init__(self, code, msg):
@@ -186,8 +243,9 @@ class Worker:
         self.q, self.jobs, self.pending, self.lock = queue.Queue(), {}, [], threading.Lock()
         threading.Thread(target=self.run, daemon=True).start()
 
-    def submit(self, kind, wid, fn, label=""):
+    def submit(self, kind, wid, fn, label="", who=None):
         job = Job(kind, wid, fn, label)
+        job.who = who
         with self.lock:
             self.jobs[job.id] = job
             ahead = [j for j in self.pending if not j.cancelled]
@@ -251,7 +309,9 @@ def server_models():
     return {"server": True, "models": models, "loaded": loaded}
 
 
-def need_server():
+def need_server(model=None):
+    if backend_for(model) == "cloud":
+        return
     if not server_models()["server"]:
         raise ApiError(503, f"the local LLM server is not running at {cg.URL}: start it with `llm start`")
 
@@ -385,28 +445,57 @@ class App:
     def __init__(self):
         self.store, self.worker, self.token = Store(), Worker(), secrets.token_hex(16)
         self._suggest = None
+        self.visits, self.visits_lock = {}, threading.Lock()  # demo: (visitor, repo) -> that visitor's questions
 
     def model_of(self, body_model):
-        return str(body_model or "") or server_models()["loaded"] or "coder"
+        m = str(body_model or "")
+        if DEMO and (m != cg.CLOUD_MODEL or not cloud_configured()) and not server_models()["server"]:
+            return cg.CLOUD_MODEL  # the hosted demo has no local server: the cloud model answers
+        return m or server_models()["loaded"] or (cg.CLOUD_MODEL if cloud_configured() and DEMO else "coder")
 
-    def ask(self, ws, question, model):
+    def visit(self, who, ws):
+        """Demo mode: one visitor's questions about one repository, kept in memory only."""
+        with self.visits_lock:
+            v = self.visits.setdefault((who, ws.id), {"turns": [], "sessions": {}})
+            v["used"] = time.time()
+            return v
+
+    def expire_visits(self, ttl):
+        cutoff = time.time() - ttl
+        with self.visits_lock:
+            for k in [k for k, v in self.visits.items() if v["used"] < cutoff]:
+                del self.visits[k]
+
+    def ask(self, ws, question, model, who=None):
         def run(job):
-            need_server()
+            need_server(model)
             t0 = time.time()
             job.emit(type="progress", msg="searching the code…")
-            s = ws.session(model)
+            if DEMO:
+                v = self.visit(who, ws)
+                with ws.lock:
+                    repo = ws.get_repo(model)
+                    s = v["sessions"].get(model)
+                    if s is None:
+                        s = v["sessions"][model] = cg.Session(repo, model)
+                        s.history = [(t["question"], t["result"].get("answer", "")) for t in v["turns"][-6:] if t.get("result")]
+            else:
+                s = ws.session(model)
             res = s.ask(question)
             for c in res.get("checks", []):
                 c["snippet"] = snippet(ws.repo, c["file"], c["start_line"], c["end_line"]) if c["status"] == "ok" else None
             turn = {"id": uuid.uuid4().hex[:10], "question": question, "result": res, "model": model,
-                    "seconds": round(time.time() - t0, 1), "at": time.time()}
-            with ws.lock:
-                ws.meta["turns"].append(turn)
-                ws.save()
+                    "backend": backend_for(model), "seconds": round(time.time() - t0, 1), "at": time.time()}
+            if DEMO:
+                v["turns"].append(turn)
+            else:
+                with ws.lock:
+                    ws.meta["turns"].append(turn)
+                    ws.save()
             return {"turn": turn}
-        return self.worker.submit("ask", ws.id, run, question)
+        return self.worker.submit("ask", ws.id, with_backend(model, run), question, who)
 
-    def explain(self, ws, path, symbol, model):
+    def explain(self, ws, path, symbol, model, who=None):
         repo = ws.get_repo(model)
         f = repo.by_path.get(path)
         if not f:
@@ -415,7 +504,7 @@ class App:
             raise ApiError(404, f"no definition named {symbol!r} in {path}")
 
         def run(job):
-            need_server()
+            need_server(model)
             t0 = time.time()
             job.emit(type="progress", msg=f"reading {symbol or path} with {model}…")
             res = cg.explain(ws.get_repo(model), model, path, symbol or None)
@@ -426,11 +515,11 @@ class App:
                                         e["result"]["symbol"] == (symbol or None))] + [entry])[-KEEP_EXPLAINS:]
                 ws.save()
             return {"explain": entry}
-        return self.worker.submit("explain", ws.id, run, f"{path}:{symbol}" if symbol else path)
+        return self.worker.submit("explain", ws.id, with_backend(model, run), f"{path}:{symbol}" if symbol else path, who)
 
     def docs(self, ws, model, max_files, out):
         def run(job):
-            need_server()
+            need_server(model)
             repo = ws.get_repo(model)
             dest = os.path.abspath(os.path.expanduser(out)) if out else os.path.join(DATA, "docs", ws.id)
             res = cg.write_docs(repo, model, dest, max(1, max_files))
@@ -440,7 +529,7 @@ class App:
                 ws.save()
             ws.summaries_for = None  # reload: new summaries were written
             return {"docs": docs_state(ws), "seconds": res["seconds"]}
-        return self.worker.submit("docs", ws.id, run, "docs")
+        return self.worker.submit("docs", ws.id, with_backend(model, run), "docs")
 
     def suggest(self):
         if self._suggest is None or time.time() - self._suggest[0] > 120:
@@ -490,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
     def local_host(self):
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").startswith("[") \
             else (self.headers.get("Host") or "").split("]")[0] + "]"
-        if host not in ("127.0.0.1", "localhost", "[::1]"):
+        if host not in LOCAL_HOSTS and host not in DEMO_HOSTS:
             raise ApiError(403, "forbidden host")
 
     def check_origin(self, params):
@@ -510,6 +599,9 @@ class Handler(BaseHTTPRequestHandler):
                 with open(INDEX, encoding="utf-8") as f:
                     body = f.read().replace("__CODEGUIDE_TOKEN__", self.app.token).encode()
                 self.send_response(200)
+                if DEMO and not self.visitor():  # an anonymous id for this browser: its questions are its own
+                    self.send_header("Set-Cookie", f"cgv={secrets.token_hex(16)}; Path=/; HttpOnly; Secure; SameSite=Strict; "
+                                                   f"Max-Age={DEMO_TTL * 24}")
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
@@ -524,12 +616,25 @@ class Handler(BaseHTTPRequestHandler):
             self.check_origin(params)
             app, store = self.app, self.app.store
             path = url.path[5:]
+            who = self.visitor()
+            if DEMO:
+                if not who:
+                    raise ApiError(403, "reload the page (no session cookie)")
+                if (method, path) in (("GET", "suggest"), ("GET", "complete"), ("POST", "open"), ("POST", "remove"),
+                                      ("POST", "rescan"), ("POST", "docs"), ("POST", "editor"), ("POST", "reveal")):
+                    raise ApiError(403, "that's turned off in the demo: run codeguide on your own machine for it")
             if method == "GET":
                 if path == "status":
                     st = server_models()
-                    return self.send_json({**st, "default": st["loaded"] or "coder", "repos": store.listing(),
-                                           "editor": bool(shutil.which("code")), "data": DATA})
+                    return self.send_json({**st, "default": app.model_of(None), "repos": store.listing(),
+                                           "editor": bool(shutil.which("code")) and not DEMO, "data": None if DEMO else DATA,
+                                           "demo": DEMO, "ttl_minutes": DEMO_TTL // 60 if DEMO else None,
+                                           "backends": {"local": st["server"], "cloud": cloud_configured(),
+                                                        "cloud_model": cg.CLOUD_MODEL}})
                 if path == "events":
+                    job = app.worker.jobs.get(p1("job", ""))
+                    if DEMO and job is not None and job.who not in (None, who):
+                        raise ApiError(404, "no such job")
                     return self.stream(p1("job", ""), int(p1("from", "0") or 0))
                 if path == "suggest":
                     return self.send_json(app.suggest())
@@ -544,7 +649,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "file":
                     return self.send_json(file_info(ws, model, p1("path", "")))
                 if path == "turns":
-                    return self.send_json({"turns": ws.meta["turns"], "busy": app.worker.busy(ws.id)})
+                    turns = app.visit(who, ws)["turns"] if DEMO else ws.meta["turns"]
+                    busy = [b for b in app.worker.busy(ws.id) if not DEMO or app.worker.jobs[b["id"]].who == who]
+                    return self.send_json({"turns": turns, "busy": busy})
                 if path == "docs":
                     return self.send_json(docs_pages(ws))
                 raise ApiError(404, "not found")
@@ -560,6 +667,9 @@ class Handler(BaseHTTPRequestHandler):
                     ws = store.open(raw, [str(x) for x in ex], bool(body.get("include_vendored")))
                     return self.send_json(ws.summary())
                 if path == "cancel":
+                    job = app.worker.jobs.get(str(body.get("job", "")))
+                    if DEMO and job is not None and job.who != who:
+                        raise ApiError(404, "no such job")
                     app.worker.cancel(str(body.get("job", "")))
                     return self.send_json({"ok": True})
                 ws = store.get(body.get("repo"))
@@ -578,9 +688,13 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "the question is empty")
                     if len(q) > 2000:
                         raise ApiError(400, "the question is too long (2,000 characters max)")
-                    return self.send_json({"job": app.ask(ws, q, model).id})
+                    if DEMO:
+                        LIMITER.check(self.client())
+                    return self.send_json({"job": app.ask(ws, q, model, who).id})
                 if path == "explain":
-                    return self.send_json({"job": app.explain(ws, str(body.get("path", "")), str(body.get("symbol") or ""), model).id})
+                    if DEMO:
+                        LIMITER.check(self.client())
+                    return self.send_json({"job": app.explain(ws, str(body.get("path", "")), str(body.get("symbol") or ""), model, who).id})
                 if path == "docs":
                     try:
                         mf = int(body.get("max_files") or 250)
@@ -592,6 +706,10 @@ class Handler(BaseHTTPRequestHandler):
                         if os.path.exists(full) and not os.path.isdir(full):
                             raise ApiError(400, f"not a folder: {full}")
                     return self.send_json({"job": app.docs(ws, model, mf, out).id})
+                if path == "clear" and DEMO:
+                    with app.visits_lock:
+                        app.visits.pop((who, ws.id), None)
+                    return self.send_json({"ok": True})
                 if path == "clear":
                     with ws.lock:
                         ws.meta["turns"] = []
@@ -626,6 +744,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": e.msg}, e.code)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def client(self):
+        """The visitor's address for rate limits: the last X-Forwarded-For entry (added by our own TLS proxy; earlier
+        entries could be forged by the client), else the connection's address. Not the cookie, which is easy to drop."""
+        hops = [h.strip() for h in (self.headers.get("X-Forwarded-For") or "").split(",") if h.strip()]
+        return hops[-1] if hops else self.client_address[0]
+
+    def visitor(self):
+        """Demo mode: this browser's anonymous id (the cgv cookie), or None."""
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "cgv" and re.fullmatch(r"[0-9a-f]{32}", v):
+                return v
+        return None
 
     def stream(self, jid, start):
         """Server-sent events: progress lines, then one done/error event."""
@@ -665,8 +797,29 @@ class Handler(BaseHTTPRequestHandler):
         self.route("POST")
 
 
+def start_demo(app):
+    """Open the demo's repositories; write docs (file summaries, module guides, overview) for any that don't have
+    them for the cloud model yet: cached on disk, so this runs once per repository and model; forget idle visitors."""
+    for path in DEMO_REPOS:
+        try:
+            ws = app.store.open(path)
+        except ApiError as e:
+            print(f"codeguide-ui: demo repository {path}: {e.msg}", file=sys.stderr)
+            continue
+        if cloud_configured() and (ws.meta.get("docs_model") != cg.CLOUD_MODEL or not docs_state(ws)["exists"]):
+            app.docs(ws, cg.CLOUD_MODEL, DEMO_DOCS_FILES, "")
+
+    def sweep():
+        while True:
+            app.expire_visits(DEMO_TTL)
+            time.sleep(60)
+    threading.Thread(target=sweep, daemon=True).start()
+
+
 def make_server(port, host="127.0.0.1"):
     Handler.app = App()
+    if DEMO:
+        start_demo(Handler.app)
     for p in [port] + list(range(port + 1, port + 20)) if port else [0]:
         try:
             srv = ThreadingHTTPServer((host, p), Handler)
@@ -702,18 +855,22 @@ def main():
     ap.add_argument("folder", nargs="?", help="a repository to open")
     ap.add_argument("--port", type=int, default=8766)
     ap.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0 only behind a proxy, with "
+                                                        "CODEGUIDE_UI_DEMO=1 and CODEGUIDE_UI_HOSTS set)")
     a = ap.parse_args()
+    if a.host not in ("127.0.0.1", "localhost", "::1") and not DEMO:
+        sys.exit("codeguide-ui: listening beyond this computer needs CODEGUIDE_UI_DEMO=1 (the demo's fixed repositories)")
     folder = os.path.abspath(a.folder) if a.folder else None
     if folder and not os.path.isdir(folder):
         sys.exit(f"codeguide-ui: not a folder: {a.folder}")
-    other = running_instance(a.port)
+    other = None if DEMO else running_instance(a.port)
     if other:
         url = hand_over(*other, folder) if folder else other[0]
         print(f"codeguide-ui is already running: {url}")
         if not a.no_browser:
             webbrowser.open(url)
         return
-    srv = make_server(a.port)
+    srv = make_server(a.port, a.host)
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
     if folder:
         try:

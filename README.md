@@ -86,6 +86,18 @@ How it's built:
 - **Local only.** It listens on 127.0.0.1. Every API call needs the per-run token, and a wrong `Host` header is refused (no DNS rebinding). Only files of the opened repository can be read.
 - **Kept between runs:** the repository list, questions and answers, and explanations, in `~/.local/share/codeguide-ui` (`CODEGUIDE_UI_DATA`). Docs go to its `docs/` folder unless you choose another, so never into the repository.
 
+### Local or cloud model, and the hosted demo
+
+With a key for an OpenAI-compatible API (`LLM_CLOUD_KEY_FILE`; the default is Groq's free tier,
+`openai/gpt-oss-120b`), the model menu gains a **Cloud** entry next to the local models. Questions, explanations and
+docs then go to that API, and a free tier's rate limit is waited out instead of failing.
+
+`CODEGUIDE_UI_DEMO=1` turns it into a **public demo** behind a TLS proxy (`--host 0.0.0.0`,
+`CODEGUIDE_UI_HOSTS=your.host.name`). It shows a fixed set of repositories (`CODEGUIDE_UI_REPOS`), with docs written
+once by the cloud model at startup. Each visitor's questions are private, kept in memory only and forgotten an hour
+after their last use. Opening folders, rescanning, generating docs and the editor are switched off. Questions and
+explanations are rate limited per visitor address (5 a minute, 40 a day) and in total (300 a day).
+
 ---
 
 ## What's in the generated docs
