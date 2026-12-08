@@ -2,13 +2,15 @@
 
 # "Explain my codebase": `codeguide`
 
-[![CI](https://github.com/humorouswarrior/codebase-guide/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/codebase-guide/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![CI](https://github.com/humorouswarrior/codebase-guide/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/codebase-guide/actions/workflows/ci.yml) [![Live demo](https://img.shields.io/badge/live%20demo-try%20it-e0a85a)](https://codeguide.130-210-42-157.sslip.io/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 > **TL;DR**
 >
 > - **What:** point it at a repository for an instant map and dependency diagram, generated onboarding docs, and Q&A or step-by-step explanations, from the terminal or a web interface.
 > - **Why trust it:** every citation is a real `file:line` whose quoted line is verified; 27 of 29 on its evaluation with no made-up answers; retrieval found 29 of 29 without an embedding model.
 > - **Try it:** `codeguide map .` · `codeguide ask . "Where is the session token checked?"`.
+
+**▶ [Try the live demo](https://codeguide.130-210-42-157.sslip.io/)**: explore three of my repositories: the map, generated docs, and questions answered with checked `file:line` citations. The demo runs on a free cloud model; run it yourself and it uses your own llama.cpp server (or the cloud, if you give it a key).
 
 **Project 4.8** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#48-explain-my-codebase-onboarding-tool-). Point it at a repository and get:
 - an instant **map** (structure, entry points, commands, a dependency diagram);
