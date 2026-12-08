@@ -1,5 +1,7 @@
 # "Explain my codebase": `codeguide`
 
+[![CI](https://github.com/humorouswarrior/codebase-guide/actions/workflows/ci.yml/badge.svg)](https://github.com/humorouswarrior/codebase-guide/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 **Project 4.8** from [PROJECT-IDEAS](https://github.com/humorouswarrior/llamacpp-setup/blob/main/docs/PROJECT-IDEAS.md#48-explain-my-codebase-onboarding-tool-). Point it at a repository and get:
 - an instant **map** (structure, entry points, commands, a dependency diagram);
 - generated **onboarding docs** (architecture, module guides, what to read first);
