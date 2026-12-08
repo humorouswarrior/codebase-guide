@@ -21,6 +21,62 @@ import argparse, ast, fnmatch, hashlib, json, math, os, re, subprocess, sys, tim
 from collections import Counter, defaultdict
 
 URL = f"http://{os.environ.get('LLM_HOST', '127.0.0.1')}:{os.environ.get('LLM_PORT', '8080')}"
+
+
+# ── model backend: a local llama.cpp server (default) or a cloud OpenAI-compatible API ──────────────
+# local: llama-server at LLM_HOST:LLM_PORT (URL above). cloud: LLM_CLOUD_URL (default: Groq's free API), key from
+# LLM_CLOUD_KEY_FILE (or LLM_CLOUD_KEY), model LLM_CLOUD_MODEL. LLM_BACKEND sets the default ("local" or "cloud");
+# use_backend() switches it for one request, so a web interface can offer both.
+import contextlib as _ctxlib, contextvars as _ctxvars  # noqa: E402
+CLOUD_URL = os.environ.get("LLM_CLOUD_URL", "https://api.groq.com/openai").rstrip("/")
+CLOUD_MODEL = os.environ.get("LLM_CLOUD_MODEL", "openai/gpt-oss-120b")
+_BACKEND = _ctxvars.ContextVar("llm_backend", default=os.environ.get("LLM_BACKEND", "local"))
+
+
+def backend():
+    return _BACKEND.get()
+
+
+@_ctxlib.contextmanager
+def use_backend(name):
+    if name not in ("local", "cloud"):
+        raise ValueError(f"unknown backend {name!r} (local or cloud)")
+    token = _BACKEND.set(name)
+    try:
+        yield
+    finally:
+        _BACKEND.reset(token)
+
+
+def cloud_key():
+    path = os.environ.get("LLM_CLOUD_KEY_FILE")
+    if path:
+        with open(os.path.expanduser(path)) as f:
+            return f.read().strip()
+    return os.environ.get("LLM_CLOUD_KEY", "")
+
+
+def llm_url():
+    return CLOUD_URL if backend() == "cloud" else URL
+
+
+def llm_headers():
+    h = {"Content-Type": "application/json", "User-Agent": "llm-tools/1.0 (+https://github.com/humorouswarrior)"}
+    if backend() == "cloud":
+        h["Authorization"] = f"Bearer {cloud_key()}"
+    return h
+
+
+def llm_body(body):
+    """The request for the current backend: the cloud gets its own model and none of llama.cpp's own fields."""
+    if backend() != "cloud":
+        return body
+    body = {k: v for k, v in body.items() if k != "chat_template_kwargs"}
+    body["model"] = CLOUD_MODEL
+    body["max_tokens"] = max(body.get("max_tokens") or 0, 1024)  # reasoning tokens count against the limit
+    if "gpt-oss" in CLOUD_MODEL:
+        body["reasoning_effort"] = "low"
+    return body
 CACHE = os.path.expanduser(os.environ.get("CODEGUIDE_CACHE", "~/.cache/codeguide"))
 VERSION = "1"
 MAX_FILE_BYTES = 400_000      # bigger files are generated or data, not code to explain
@@ -28,6 +84,18 @@ FULL_TEXT = 6_000             # files up to this size are summarised from their 
 BATCH_CHARS = 22_000          # characters of code per summarising request (several small files per request)
 ASK_BUDGET = int(os.environ.get("CODEGUIDE_ASK_BUDGET", 18_000))  # characters of code shown per question (30k: same accuracy, slower)
 MAP_BUDGET = 9_000            # characters of "repo map" (file + one-line summary) per question
+# A cloud API's free tier caps each request at a few thousand tokens: smaller shares there.
+CLOUD_ASK_BUDGET = int(os.environ.get("CODEGUIDE_CLOUD_ASK_BUDGET", 7_000))
+CLOUD_MAP_BUDGET = int(os.environ.get("CODEGUIDE_CLOUD_MAP_BUDGET", 3_500))
+CLOUD_DIFF_BUDGET = int(os.environ.get("CODEGUIDE_CLOUD_DIFF_BUDGET", 12_000))
+
+
+def ask_budget():
+    return CLOUD_ASK_BUDGET if backend() == "cloud" else ASK_BUDGET
+
+
+def map_budget():
+    return CLOUD_MAP_BUDGET if backend() == "cloud" else MAP_BUDGET
 ENUM_LIMIT = 400              # JSON-schema enums of paths up to this size (grammar-enforced: no invented paths)
 ATTEMPTS = 3
 B, G, R, Y, D, N = ("\033[1m", "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m") if sys.stdout.isatty() \
@@ -581,6 +649,8 @@ class ContextTooBig(Exception):
 
 
 def pick_model(requested):
+    if backend() == "cloud":
+        return CLOUD_MODEL
     if requested:
         return requested
     try:
@@ -595,14 +665,14 @@ def ask_json(model, messages, schema, max_tokens=1500):
     body = {"model": model, "temperature": 0.2, "max_tokens": max_tokens, "messages": messages,
             "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
             "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}}
-    req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(llm_url() + "/v1/chat/completions", json.dumps(llm_body(body)).encode(), llm_headers())
     try:
         with urllib.request.urlopen(req, timeout=1200) as r:
             reply = json.load(r)
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")
-        if "context" in detail.lower() and ("exceed" in detail.lower() or "size" in detail.lower()):
-            raise ContextTooBig()
+        if e.code == 413 or ("context" in detail.lower() and ("exceed" in detail.lower() or "size" in detail.lower())):
+            raise ContextTooBig()  # 413: a cloud API's per-request token cap
         sys.exit(f"codeguide: server error {e.code}: {detail[:200]}")
     except (urllib.error.URLError, OSError) as e:
         sys.exit(f"codeguide: cannot reach {URL} ({e}). Start the server with: llm start")
@@ -1228,7 +1298,8 @@ class Index:
                 scores[i] += idf * cnt * (k1 + 1) / (cnt + k1 * (1 - b + b * lens[i] / avg))
         return [i for s, i in sorted(((s, i) for i, s in scores.items()), reverse=True) if s > 0]
 
-    def select(self, query, budget=ASK_BUDGET, exclude=(), extra=""):
+    def select(self, query, budget=None, exclude=(), extra=""):
+        budget = budget or ask_budget()
         """Best chunks up to the budget, merged per file and shown in file order. With `extra` (search words),
         two rankings are interleaved, one for the question and one for the words, so the suggested words can add
         code but never push out what matches the question itself."""
@@ -1296,7 +1367,8 @@ Rules:
 4. Answer concisely for a developer. Mention places like `path/file.py:42` and name functions in `backticks`."""
 
 
-def repo_map(repo, budget=MAP_BUDGET):
+def repo_map(repo, budget=None):
+    budget = budget or map_budget()
     imp = repo.importance()
     lines, used = [], 0
     for f in sorted(repo.files, key=lambda f: (-imp[f.path], f.path)):
@@ -1390,7 +1462,7 @@ class Session:
         code, shown = show_chunks(self.repo, picked)
         # the repository map comes first and never changes, so llama-server keeps it cached between questions
         messages = [{"role": "system", "content": ASK_SYSTEM},
-                    {"role": "user", "content": f"REPOSITORY MAP of {self.repo.name} (file: what it does)\n{self.map}"},
+                    {"role": "user", "content": f"REPOSITORY MAP of {self.repo.name} (file: what it does)\n{self.map[:map_budget()]}"},
                     {"role": "assistant", "content": "I have the map. Show me the code."},
                     {"role": "user", "content": f"CODE (line numbers on the left)\n\n{code}"},
                     {"role": "assistant", "content": "I have read the code. Ask your question."}]
@@ -1715,7 +1787,8 @@ def collect_changes(root, base=None, head=None, uncommitted=False):
             "files": files, "commits": commits, "diff_chars": len(diff)}
 
 
-def diff_for_model(files, budget=DIFF_BUDGET):
+def diff_for_model(files, budget=None):
+    budget = budget or (CLOUD_DIFF_BUDGET if backend() == "cloud" else DIFF_BUDGET)
     """The diff as the model sees it: each file's hunks with NEW/OLD line numbers, every file at least
     DIFF_FILE_MIN characters, lockfiles and binaries only named. Returns (text, truncated?)."""
     shown = [f for f in files if not f["binary"] and not re.search(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|"
