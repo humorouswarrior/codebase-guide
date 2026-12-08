@@ -122,6 +122,19 @@ class Api(unittest.TestCase):
         self.assertIn(self.s.token.encode(), html)
         self.assertNotIn(b"__CODEGUIDE_TOKEN__", html)
 
+    def test_security_headers_on_every_response(self):
+        for path, token in (("/", False), ("/api/repos", True), ("/api/repos", False)):
+            req = urllib.request.Request(self.s.base + path, headers={"X-Codeguide-Token": self.s.token} if token else {})
+            try:
+                r = urllib.request.urlopen(req, timeout=10)
+            except urllib.error.HTTPError as e:  # refused responses carry them too
+                r = e
+            with r:
+                h = r.headers
+                self.assertEqual((h["X-Content-Type-Options"], h["X-Frame-Options"]), ("nosniff", "DENY"), path)
+                if path == "/":
+                    self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
+
     def test_api_needs_token_and_local_host(self):
         self.assertEqual(self.s.req("/api/status", token=False)[0], 403)
         self.assertEqual(self.s.req("/api/status", headers={"X-Codeguide-Token": "0" * 32})[0], 403)
